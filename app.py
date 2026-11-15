@@ -2,26 +2,21 @@ import os
 import textwrap
 import uuid
 from datetime import datetime
-from typing import Optional
+from typing import Any, Dict, List, Optional, Tuple
 import pandas as pd
 from PIL import Image
 import plotly.express as px
 import streamlit as st
 
-from core.dataset_config import DatasetConfig, DatasetRegistry, StageConfig
+from core.dataset_config import DatasetConfig, DatasetRegistry, StageConfig, SubsetConfig
 from core.dataset_manager import DatasetManager
 from core.evaluator import ModelEvaluator
 from core.gemini_benchmark import GeminiBenchmarkRunner
+from core.lifecycle import reevaluate_candidates_for_new_split
 from core.pipeline import PipelineEvaluator
 from core.r2_sync import R2SyncManager
 from core.storage import StorageManager, verify_admin_password
 from scripts.seed_intro_data import seed_cat_dataset
-
-st.set_page_config(
-    page_title="MIPS: Machine Learning Leaderboard",
-    page_icon="🌿",
-    layout="wide",
-)
 
 
 @st.cache_resource
@@ -53,7 +48,7 @@ def is_admin_unlocked() -> bool:
 def render_admin_gate(key_prefix: str) -> bool:
     if is_admin_unlocked():
         col_a, col_b = st.columns([4, 1])
-        col_a.success("🔓 Admin Unlocked (Live Gemini & Force Re-Split enabled)")
+        col_a.success("🔓 Admin Unlocked (Live Gemini, Expand Test Set & Near-Match Override enabled)")
         if col_b.button("🔒 Lock", key=f"{key_prefix}_lock"):
             st.session_state["gemini_admin_unlocked"] = False
             st.rerun()
@@ -155,6 +150,186 @@ def render_confusion_matrix(metrics: dict, pos_label: str, neg_label: str, key: 
     else:
         st.markdown(card_html, unsafe_allow_html=True)
 
+def _effective_subset_metrics(run: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    sub_map = run.get("subset_metrics")
+    if isinstance(sub_map, dict):
+        return sub_map
+    legacy_m = dict(run.get("metrics", {}) or {})
+    if legacy_m:
+        legacy_m.setdefault(
+            "total_samples",
+            sum(legacy_m.get(k, 0) for k in ("tp", "fp", "tn", "fn")) or 1,
+        )
+        return {"default": legacy_m}
+    return {}
+
+
+def build_leaderboard_rows(
+    student_runs: List[Dict[str, Any]],
+    gemini_entries: List[Dict[str, Any]],
+    current_split: int,
+    split_filter: Optional[int] = None,
+    sort_by_subset: Optional[str] = None,
+    include_archival: bool = True,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Filter, rank, and format Gemini benchmarks + student runs for leaderboard rendering."""
+
+    def _keep(entry: Dict[str, Any]) -> bool:
+        status_val = (entry.get("status") or "candidate").lower()
+        if not include_archival and status_val == "archival":
+            return False
+        if split_filter is not None and int(entry.get("split_version", 1) or 1) != int(split_filter):
+            return False
+        return True
+
+    def _student_sort_key(item: Dict[str, Any]) -> tuple:
+        is_candidate = (item.get("status") or "candidate").lower() == "candidate"
+        metrics = item.get("metrics", {}) or {}
+        if sort_by_subset is None:
+            has_subset_score = True
+            sub_incomplete = False
+            f1 = metrics.get("f1", 0.0)
+            acc = metrics.get("accuracy", 0.0)
+        else:
+            sub_map = _effective_subset_metrics(item)
+            sub_entry = sub_map.get(sort_by_subset)
+            if isinstance(sub_entry, dict):
+                total_s = sub_entry.get(
+                    "total_samples",
+                    sub_entry.get("tp", 0)
+                    + sub_entry.get("fp", 0)
+                    + sub_entry.get("tn", 0)
+                    + sub_entry.get("fn", 0),
+                )
+                has_subset_score = bool(total_s > 0)
+            else:
+                has_subset_score = False
+            sub_incomplete = (
+                bool(sub_entry.get("incomplete_stage", False))
+                if has_subset_score and isinstance(sub_entry, dict)
+                else False
+            )
+            if has_subset_score and isinstance(sub_entry, dict):
+                f1 = sub_entry.get("f1", 0.0)
+                acc = sub_entry.get("accuracy", 0.0)
+            else:
+                f1 = 0.0
+                acc = 0.0
+        return (
+            is_candidate,
+            has_subset_score,
+            not sub_incomplete,
+            float(f1) if f1 is not None else 0.0,
+            float(acc) if acc is not None else 0.0,
+        )
+
+    filtered_gemini = [g for g in gemini_entries if _keep(g)]
+    filtered_students = sorted(
+        [r for r in student_runs if _keep(r)],
+        key=_student_sort_key,
+        reverse=True,
+    )
+
+    active_gemini = [g for g in filtered_gemini if (g.get("status") or "candidate").lower() != "archival"]
+    archival_gemini = [g for g in filtered_gemini if (g.get("status") or "candidate").lower() == "archival"]
+    candidate_students = [r for r in filtered_students if (r.get("status") or "candidate").lower() != "archival"]
+    archival_students = [r for r in filtered_students if (r.get("status") or "candidate").lower() == "archival"]
+
+    def _cohort_cell(entry: Dict[str, Any]) -> str:
+        assert sort_by_subset is not None
+        sub_m = _effective_subset_metrics(entry).get(sort_by_subset)
+        if not isinstance(sub_m, dict):
+            return "—"
+        total_s = sub_m.get(
+            "total_samples",
+            sub_m.get("tp", 0) + sub_m.get("fp", 0) + sub_m.get("tn", 0) + sub_m.get("fn", 0),
+        )
+        if total_s <= 0:
+            return "—"
+        f1_pct = f"{(sub_m.get('f1', 0.0) or 0.0) * 100:.1f}%"
+        if sub_m.get("incomplete_stage"):
+            return f"{f1_pct} (Incomplete (1 stage only))"
+        return f1_pct
+
+    def _build_row(entry: Dict[str, Any], rank_str: str, is_gemini: bool) -> Dict[str, Any]:
+        status_label = "Archival" if (entry.get("status") or "candidate").lower() == "archival" else "Candidate"
+        m = entry.get("metrics", {}) or {}
+        sv = int(entry.get("split_version", 1) or 1)
+        row: Dict[str, Any] = {
+            "Rank": rank_str,
+            "Status": status_label,
+            "Team": entry.get("model_name", "Gemini 3.5 Flash-Lite") if is_gemini else entry.get("team_name", ""),
+            "Version": entry.get("version", "Zero-Shot VLM (SI)") if is_gemini else entry.get("model_version", ""),
+            "Train Mix": "Zero-Shot" if is_gemini else (entry.get("train_mix") or "—"),
+            "Split": f"v{sv}",
+        }
+        if sort_by_subset is not None:
+            row[f"Cohort F1 ({sort_by_subset})"] = _cohort_cell(entry)
+        row.update({
+            "F1-Score": f"{(m.get('f1', 0.0) or 0.0) * 100:.1f}%",
+            "Accuracy": f"{(m.get('accuracy', 0.0) or 0.0) * 100:.1f}%",
+            "Precision": f"{(m.get('precision', 0.0) or 0.0) * 100:.1f}%",
+            "Recall": f"{(m.get('recall', 0.0) or 0.0) * 100:.1f}%",
+            "TP": m.get("tp", 0),
+            "FP": m.get("fp", 0),
+            "TN": m.get("tn", 0),
+            "FN": m.get("fn", 0),
+            "Submitted": "Coach Baseline" if is_gemini else entry.get("timestamp", "")[:16].replace("T", " "),
+            "Notes": "Google Foundation Model Reference" if is_gemini else (entry.get("notes") or ""),
+        })
+        return row
+
+    rows: List[Dict[str, Any]] = []
+    inspectable_runs: List[Dict[str, Any]] = []
+
+    for g in active_gemini:
+        rows.append(_build_row(g, "🤖 BENCHMARK", is_gemini=True))
+        g_name = g.get("model_name", "Gemini 3.5 Flash-Lite")
+        g_ver = g.get("version", "Zero-Shot VLM")
+        sv = int(g.get("split_version", 1) or 1)
+        inspectable_runs.append({
+            "label": f"🤖 Benchmark: {g_name} ({g_ver}) — v{sv}",
+            "run": g,
+            "is_benchmark": True,
+        })
+
+    for rank, r in enumerate(candidate_students, 1):
+        rows.append(_build_row(r, f"#{rank}", is_gemini=False))
+        team = r.get("team_name", "Team")
+        ver = r.get("model_version", "")
+        f1 = (r.get("metrics", {}) or {}).get("f1", 0.0) or 0.0
+        inspectable_runs.append({
+            "label": f"#{rank}: {team} ({ver}) — F1: {f1 * 100:.1f}%",
+            "run": r,
+            "is_benchmark": False,
+        })
+
+    for g in archival_gemini:
+        rows.append(_build_row(g, "🗄️ ARCHIVAL", is_gemini=True))
+        g_name = g.get("model_name", "Gemini 3.5 Flash-Lite")
+        g_ver = g.get("version", "Zero-Shot VLM")
+        sv = int(g.get("split_version", 1) or 1)
+        inspectable_runs.append({
+            "label": f"🗄️ Archival Benchmark: {g_name} ({g_ver}) — v{sv}",
+            "run": g,
+            "is_benchmark": True,
+        })
+
+    for r in archival_students:
+        rows.append(_build_row(r, "🗄️ ARCHIVAL", is_gemini=False))
+        team = r.get("team_name", "Team")
+        ver = r.get("model_version", "")
+        f1 = (r.get("metrics", {}) or {}).get("f1", 0.0) or 0.0
+        sv = int(r.get("split_version", 1) or 1)
+        inspectable_runs.append({
+            "label": f"🗄️ ARCHIVAL (v{sv}): {team} ({ver}) — F1: {f1 * 100:.1f}%",
+            "run": r,
+            "is_benchmark": False,
+        })
+
+    return rows, inspectable_runs
+
+
 def render_board(
     storage: StorageManager,
     dataset_config: DatasetConfig,
@@ -165,114 +340,113 @@ def render_board(
     r2_sync: Optional[R2SyncManager] = None,
 ):
     st.header(f"{stage_name} Leaderboard")
-    current_split = dataset_config.split_version
-    split_choice = st.radio(
-        "Test Split Version",
-        options=["current", "all"],
-        format_func=lambda x: f"Current Split (v{current_split})" if x == "current" else "All Split Versions",
-        horizontal=True,
-        key=f"split_filter_{dataset_config.id}_{stage}",
-    )
-    split_filter = current_split if split_choice == "current" else None
+    current_split = int(dataset_config.split_version or 1)
+
+    split_options = ["current"] + [f"v{v}" for v in range(current_split, 0, -1)] + ["all"]
+
+    def _format_split_opt(opt: str) -> str:
+        if opt == "current":
+            return f"Current Split (v{current_split})"
+        if opt == "all":
+            return "All Split Versions"
+        return f"Split {opt}"
+
+    f_col1, f_col2, f_col3 = st.columns([2, 2, 1])
+    with f_col1:
+        split_choice = st.selectbox(
+            "Test Split Version",
+            options=split_options,
+            format_func=_format_split_opt,
+            key=f"split_filter_{dataset_config.id}_{stage}",
+        )
+    if split_choice == "current":
+        split_filter: Optional[int] = current_split
+    elif split_choice == "all":
+        split_filter = None
+    else:
+        split_filter = int(split_choice[1:])
+
+    subset_keys = list(dataset_config.subsets.keys())
+    with f_col2:
+        rank_by = st.selectbox(
+            "Rank By",
+            options=["overall"] + subset_keys,
+            format_func=lambda k: (
+                "Overall (All Test Images)"
+                if k == "overall"
+                else f"Cohort: {dataset_config.subsets[k].name} ({k})"
+            ),
+            key=f"rank_by_{dataset_config.id}_{stage}",
+        )
+    sort_by_subset = None if rank_by == "overall" else rank_by
+
+    with f_col3:
+        st.write("")
+        include_archival = st.checkbox(
+            "Include Archival",
+            value=True,
+            key=f"include_archival_{dataset_config.id}_{stage}",
+        )
+
     leaderboard = storage.get_leaderboard(
         stage=stage,
         dataset_id=dataset_config.id,
         split_version=split_filter,
+        sort_by_subset=sort_by_subset,
+        include_archival=include_archival,
     )
 
-    # Check for cached Gemini benchmarks
     gemini_runner = GeminiBenchmarkRunner(dataset_config=dataset_config, r2_sync=r2_sync)
-    gemini_entries = gemini_runner.get_stage_benchmarks(stage)
+    gemini_entries = (
+        [] if stage == "pipeline" else gemini_runner.get_stage_benchmarks(stage, split_version=split_filter)
+    )
 
-    if not leaderboard and not gemini_entries:
-        st.info(f"No models submitted to {stage_name} (split v{current_split}) yet. Be the first team to submit!")
+    rows, inspectable_runs = build_leaderboard_rows(
+        student_runs=leaderboard,
+        gemini_entries=gemini_entries,
+        current_split=current_split,
+        split_filter=split_filter,
+        sort_by_subset=sort_by_subset,
+        include_archival=include_archival,
+    )
+
+    if not rows:
+        st.info(f"No models submitted matching current filters on {stage_name} yet.")
         return
 
     # Top summary metrics
     if leaderboard:
         top_run = leaderboard[0]
-        top_metrics = top_run.get("metrics", {})
+        if sort_by_subset is not None:
+            top_metrics = _effective_subset_metrics(top_run).get(sort_by_subset, {})
+        else:
+            top_metrics = top_run.get("metrics", {})
         col1, col2, col3, col4 = st.columns(4)
-        col1.metric("🥇 Top Student F1", f"{top_metrics.get('f1', 0.0):.3f}")
-        col2.metric("🎯 Top Accuracy", f"{top_metrics.get('accuracy', 0.0) * 100:.1f}%")
+        col1.metric("🥇 Top Student F1", f"{(top_metrics.get('f1', 0.0) or 0.0) * 100:.1f}%")
+        col2.metric("🎯 Top Accuracy", f"{(top_metrics.get('accuracy', 0.0) or 0.0) * 100:.1f}%")
         col3.metric("🏆 Top Team", f"{top_run.get('team_name', 'Unknown')} ({top_run.get('model_version', '')})")
         col4.metric("📊 Total Submissions", len(leaderboard))
 
-    # Leaderboard table
-    rows = []
-    for gemini_entry in gemini_entries:
-        gm = gemini_entry.get("metrics", {})
-        gemini_label = gemini_entry.get("model_name", "Gemini 3.5 Flash-Lite")
-        gemini_version = gemini_entry.get("version", "Zero-Shot VLM (SI)")
-        rows.append({
-            "Rank": "🤖 BENCHMARK",
-            "Team": gemini_label,
-            "Version": gemini_version,
-            "Split": f"v{gemini_entry.get('split_version', current_split)}",
-            "F1-Score": f"{gm.get('f1', 0.0):.3f}",
-            "Accuracy": f"{gm.get('accuracy', 0.0) * 100:.1f}%",
-            "Precision": f"{gm.get('precision', 0.0):.3f}",
-            "Recall": f"{gm.get('recall', 0.0):.3f}",
-            "TP": gm.get("tp", 0),
-            "FP": gm.get("fp", 0),
-            "TN": gm.get("tn", 0),
-            "FN": gm.get("fn", 0),
-            "Submitted": "Coach Baseline",
-            "Notes": "Google Foundation Model Reference",
-        })
-
-    for rank, run in enumerate(leaderboard, 1):
-        m = run.get("metrics", {})
-        dt = run.get("timestamp", "")[:16].replace("T", " ")
-        rows.append({
-            "Rank": f"#{rank}",
-            "Team": run.get("team_name", ""),
-            "Version": run.get("model_version", ""),
-            "Split": f"v{run.get('split_version', 1)}",
-            "F1-Score": f"{m.get('f1', 0.0):.3f}",
-            "Accuracy": f"{m.get('accuracy', 0.0) * 100:.1f}%",
-            "Precision": f"{m.get('precision', 0.0):.3f}",
-            "Recall": f"{m.get('recall', 0.0):.3f}",
-            "TP": m.get("tp", 0),
-            "FP": m.get("fp", 0),
-            "TN": m.get("tn", 0),
-            "FN": m.get("fn", 0),
-            "Submitted": dt,
-            "Notes": run.get("notes", ""),
-        })
-
     df = pd.DataFrame(rows)
 
-    # Build ordered list of inspectable run objects matching the table rows
-    inspectable_runs = []
-    for gemini_entry in gemini_entries:
-        gemini_label = gemini_entry.get("model_name", "Gemini 3.5 Flash-Lite")
-        gemini_version = gemini_entry.get("version", "Zero-Shot VLM")
-        inspectable_runs.append({
-            "label": f"🤖 Benchmark: {gemini_label} ({gemini_version})",
-            "run": gemini_entry,
-        })
+    def _style_archival_row(row: pd.Series) -> List[str]:
+        if row.get("Status") == "Archival":
+            return ["color: #6b7280; background-color: #f3f4f6" for _ in row]
+        return ["" for _ in row]
 
-    for rank, run in enumerate(leaderboard, 1):
-        team = run.get("team_name", "Team")
-        ver = run.get("model_version", "")
-        f1 = run.get("metrics", {}).get("f1", 0.0)
-        inspectable_runs.append({
-            "label": f"#{rank}: {team} ({ver}) — F1: {f1:.3f}",
-            "run": run,
-        })
+    styled_df = df.style.apply(_style_archival_row, axis=1)
 
     st.caption("💡 **Tip:** Click on any row in the table below to inspect its Confusion Matrix & Bloopers!")
     selection = st.dataframe(
-        df,
+        styled_df,
         use_container_width=True,
         hide_index=True,
         on_select="rerun",
         selection_mode="single-row",
-        key=f"leaderboard_table_{stage}",
+        key=f"leaderboard_table_{dataset_config.id}_{stage}",
     )
 
-    # Determine which run is selected
+    sel_state_key = f"selected_run_idx_{dataset_config.id}_{stage}"
     selected_idx = 0
     if selection:
         sel = getattr(selection, "selection", selection)
@@ -284,9 +458,9 @@ def render_board(
             row_clicked = selected_rows[0]
             if 0 <= row_clicked < len(inspectable_runs):
                 selected_idx = row_clicked
-                st.session_state[f"selected_run_idx_{stage}"] = selected_idx
-        elif f"selected_run_idx_{stage}" in st.session_state:
-            saved_idx = st.session_state[f"selected_run_idx_{stage}"]
+                st.session_state[sel_state_key] = selected_idx
+        elif sel_state_key in st.session_state:
+            saved_idx = st.session_state[sel_state_key]
             if 0 <= saved_idx < len(inspectable_runs):
                 selected_idx = saved_idx
 
@@ -299,12 +473,14 @@ def render_board(
     )
     chart_data = []
     for h in history:
-        m = h.get("metrics", {})
+        if not include_archival and (h.get("status") or "candidate").lower() == "archival":
+            continue
+        m = h.get("metrics", {}) or {}
         chart_data.append({
             "Submission": h.get("timestamp", "")[:16].replace("T", " "),
             "Team": h.get("team_name", "Team"),
-            "F1-Score": m.get("f1", 0.0),
-            "Accuracy": m.get("accuracy", 0.0),
+            "F1-Score": round((m.get("f1", 0.0) or 0.0) * 100.0, 1),
+            "Accuracy": round((m.get("accuracy", 0.0) or 0.0) * 100.0, 1),
         })
 
     if chart_data:
@@ -315,9 +491,9 @@ def render_board(
             y="F1-Score",
             color="Team",
             markers=True,
-            title="Team F1-Score Progress",
+            title="Team F1-Score Progress (%)",
         )
-        st.plotly_chart(fig_line, use_container_width=True, key=f"progress_chart_{stage}")
+        st.plotly_chart(fig_line, use_container_width=True, key=f"progress_chart_{dataset_config.id}_{stage}")
 
     # Detailed inspection of selected run
     if inspectable_runs:
@@ -329,21 +505,24 @@ def render_board(
             options=list(range(len(inspectable_runs))),
             format_func=lambda i: inspectable_runs[i]["label"],
             index=selected_idx,
-            key=f"select_run_sb_{stage}",
+            key=f"select_run_sb_{dataset_config.id}_{stage}",
         )
         if chosen_idx != selected_idx:
-            st.session_state[f"selected_run_idx_{stage}"] = chosen_idx
+            st.session_state[sel_state_key] = chosen_idx
             selected_idx = chosen_idx
 
         target_item = inspectable_runs[selected_idx]
         target_run = target_item["run"]
         run_id = target_run.get("id")
 
+        if target_run.get("train_mix"):
+            st.caption(f"🧪 **Train Mix:** `{target_run['train_mix']}`")
+
         notes = target_run.get("notes")
         if notes:
             st.info(f"📝 **Team Hypothesis & Experiment Notes:** {notes}")
 
-        if target_run.get("prompt") or target_run.get("preset") or target_item["label"].startswith("🤖 Benchmark:"):
+        if target_run.get("prompt") or target_run.get("preset") or target_item.get("is_benchmark"):
             preset_key = target_run.get("preset", "flash_lite")
             api_type = GeminiBenchmarkRunner.BENCHMARK_PRESETS.get(preset_key, {}).get("api_type", "generate_content")
             prompt_text = target_run.get("prompt") or gemini_runner.get_default_prompt(stage, api_type=api_type)
@@ -351,7 +530,24 @@ def render_board(
                 with st.expander("📝 Gemini Prompt / Instructions Used", expanded=False):
                     st.code(prompt_text, language="text")
 
-        if stage == "pipeline":
+        if not target_item.get("is_benchmark") and run_id:
+            with st.expander("🛠️ Coach Controls", expanded=False):
+                if render_admin_gate(f"coach_run_{dataset_config.id}_{stage}_{run_id}"):
+                    curr_status = (target_run.get("status") or "candidate").lower()
+                    next_status = "archival" if curr_status == "candidate" else "candidate"
+                    btn_label = (
+                        "🗄️ Mark Run as Archival"
+                        if next_status == "archival"
+                        else "↩️ Restore Run to Candidate"
+                    )
+                    if st.button(
+                        btn_label,
+                        key=f"toggle_status_{dataset_config.id}_{stage}_{run_id}_{selected_idx}",
+                    ):
+                        storage.set_run_status(dataset_config.id, run_id, next_status)
+                        st.rerun()
+
+        if stage == "pipeline" and run_id:
             s1_art = storage.get_model_artifact_bytes(run_id, subdir="stage1")
             s2_art = storage.get_model_artifact_bytes(run_id, subdir="stage2")
             if s1_art or s2_art:
@@ -362,7 +558,7 @@ def render_board(
                         data=s1_art[1],
                         file_name=s1_art[0],
                         mime="application/zip",
-                        key=f"dl_{stage}_{run_id}_s1_{selected_idx}",
+                        key=f"dl_{dataset_config.id}_{stage}_{run_id}_s1_{selected_idx}",
                     )
                 if s2_art:
                     dl_c2.download_button(
@@ -370,9 +566,9 @@ def render_board(
                         data=s2_art[1],
                         file_name=s2_art[0],
                         mime="application/zip",
-                        key=f"dl_{stage}_{run_id}_s2_{selected_idx}",
+                        key=f"dl_{dataset_config.id}_{stage}_{run_id}_s2_{selected_idx}",
                     )
-        else:
+        elif run_id:
             artifact = storage.get_model_artifact_bytes(run_id)
             if artifact:
                 st.download_button(
@@ -380,37 +576,106 @@ def render_board(
                     data=artifact[1],
                     file_name=artifact[0],
                     mime="application/zip",
-                    key=f"dl_{stage}_{run_id}_{selected_idx}",
+                    key=f"dl_{dataset_config.id}_{stage}_{run_id}_{selected_idx}",
                 )
+
+        eff_subsets = _effective_subset_metrics(target_run)
+        raw_errors = target_run.get("errors", []) or []
+        avail_cohorts = set(eff_subsets.keys()) | {
+            str(e.get("subset") or "default") for e in raw_errors
+        }
+        ordered_cohorts = [c for c in dataset_config.subsets if c in avail_cohorts] + sorted(
+            c for c in avail_cohorts if c not in dataset_config.subsets
+        )
+        chosen_cohort = "overall"
+        if ordered_cohorts:
+            chosen_cohort = st.selectbox(
+                "🔬 Inspect Cohort Breakdown",
+                options=["overall"] + ordered_cohorts,
+                format_func=lambda c: (
+                    "Overall (All Test Images)"
+                    if c == "overall"
+                    else f"Cohort: {dataset_config.subsets[c].name} ({c})"
+                    if c in dataset_config.subsets
+                    else f"Cohort: {c}"
+                ),
+                key=f"deep_dive_cohort_{dataset_config.id}_{stage}_{selected_idx}",
+            )
 
         col_cm, col_err = st.columns([1, 1])
         with col_cm:
+            if chosen_cohort == "overall":
+                cm_metrics = target_run.get("metrics", {}) or {}
+            else:
+                cm_metrics = eff_subsets.get(chosen_cohort, {}) or {}
+                if cm_metrics.get("incomplete_stage"):
+                    avail_st = cm_metrics.get("available_stage", "partial")
+                    st.caption(f"⚠️ Partial cohort coverage ({avail_st} only in test set).")
             render_confusion_matrix(
-                target_run.get("metrics", {}),
+                cm_metrics,
                 pos_label=pos_label,
                 neg_label=neg_label,
-                key=f"board_cm_{stage}_{selected_idx}",
+                key=f"board_cm_{dataset_config.id}_{stage}_{selected_idx}",
             )
+
+            if stage == "pipeline":
+                s1_cfg = dataset_config.stages.get("stage1")
+                s2_cfg = dataset_config.stages.get("stage2")
+                if chosen_cohort == "overall":
+                    s1_m = target_run.get("stage1_metrics")
+                    s2_m = target_run.get("stage2_metrics")
+                else:
+                    s1_m = (target_run.get("stage1_subset_metrics") or {}).get(chosen_cohort)
+                    s2_m = (target_run.get("stage2_subset_metrics") or {}).get(chosen_cohort)
+                if s1_m or s2_m:
+                    sc1, sc2 = st.columns(2)
+                    if s1_m and s1_cfg:
+                        with sc1:
+                            st.caption(f"**Stage 1 ({s1_cfg.name})**")
+                            render_confusion_matrix(
+                                s1_m,
+                                pos_label=s1_cfg.pos_label,
+                                neg_label=s1_cfg.neg_label,
+                                key=f"board_cm_s1_{dataset_config.id}_{selected_idx}_{chosen_cohort}",
+                            )
+                    if s2_m and s2_cfg:
+                        with sc2:
+                            st.caption(f"**Stage 2 ({s2_cfg.name})**")
+                            render_confusion_matrix(
+                                s2_m,
+                                pos_label=s2_cfg.pos_label,
+                                neg_label=s2_cfg.neg_label,
+                                key=f"board_cm_s2_{dataset_config.id}_{selected_idx}_{chosen_cohort}",
+                            )
 
         with col_err:
             st.write("<b>Bloopers Gallery (Model Errors on Test Dataset):</b>", unsafe_allow_html=True)
-            errors = target_run.get("errors", [])
-            if not errors:
+            if not raw_errors:
                 st.success("🎉 Perfect score! No errors found on the test dataset.")
             else:
-                st.caption(f"Showing up to 6 mistakes ({len(errors)} total errors):")
-                err_cols = st.columns(min(3, len(errors)))
-                for idx, err in enumerate(errors[:6]):
-                    ecol = err_cols[idx % len(err_cols)]
-                    with ecol:
-                        err_path = err.get("image_path")
-                        conf = err.get("confidence")
-                        conf_str = f" ({conf * 100:.1f}%)" if conf is not None else ""
-                        caption = f"{err.get('error_type')}: True='{err.get('true_label')}', Pred='{err.get('predicted_label')}'{conf_str}"
-                        if err_path and os.path.exists(err_path):
-                            st.image(err_path, caption=caption, use_container_width=True)
-                        else:
-                            st.write(f"- {caption} ({err.get('filename')})")
+                display_errors = (
+                    raw_errors
+                    if chosen_cohort == "overall"
+                    else [e for e in raw_errors if (e.get("subset") or "default") == chosen_cohort]
+                )
+                if not display_errors:
+                    st.info(f"No recorded mistakes for cohort `{chosen_cohort}`.")
+                else:
+                    st.caption(f"Showing up to 6 mistakes ({len(display_errors)} shown / {len(raw_errors)} recorded):")
+                    err_cols = st.columns(min(3, len(display_errors)))
+                    for idx, err in enumerate(display_errors[:6]):
+                        ecol = err_cols[idx % len(err_cols)]
+                        with ecol:
+                            err_path = err.get("image_path")
+                            conf = err.get("confidence")
+                            conf_str = f" ({conf * 100:.1f}%)" if conf is not None else ""
+                            sub_tag = f"[Cohort: {err.get('subset', 'default')}] "
+                            st_tag = f"[{err['stage']}] " if err.get("stage") else ""
+                            caption = f"{st_tag}{sub_tag}{err.get('error_type')}: True='{err.get('true_label')}', Pred='{err.get('predicted_label')}'{conf_str}"
+                            if err_path and os.path.exists(err_path):
+                                st.image(err_path, caption=caption, use_container_width=True)
+                            else:
+                                st.write(f"- {caption} ({err.get('filename')})")
 
 def render_submit_tab(
     storage: StorageManager,
@@ -455,6 +720,30 @@ def render_submit_tab(
 
     uploaded_zip = st.file_uploader("Upload Teachable Machine exported .zip", type=["zip"])
 
+    sub_versions = dataset_mgr.get_subset_train_versions(stage)
+    mix_options = [
+        f"{sid}@v{v}"
+        for sid, latest_v in sorted(sub_versions.items())
+        for v in range(1, int(latest_v) + 1)
+    ]
+    mix_c1, mix_c2 = st.columns(2)
+    with mix_c1:
+        selected_mix_tags = st.multiselect(
+            "Cohorts Used in Training (optional)",
+            options=mix_options,
+            key=f"submit_mix_ms_{dataset_config.id}_{stage}",
+        )
+    with mix_c2:
+        custom_mix_note = st.text_input(
+            "Custom Train Mix Note (optional)",
+            placeholder="e.g., default@v2 + night@v1",
+            key=f"submit_mix_txt_{dataset_config.id}_{stage}",
+        )
+    mix_parts = list(selected_mix_tags)
+    if custom_mix_note.strip():
+        mix_parts.append(custom_mix_note.strip())
+    train_mix = " + ".join(mix_parts) if mix_parts else None
+
     if st.button("🚀 Run Evaluation & Post to Leaderboard", type="primary"):
         if not team_name:
             st.error("Please enter your Team Name.")
@@ -480,17 +769,23 @@ def render_submit_tab(
                     "id": run_id,
                     "dataset_id": dataset_config.id,
                     "split_version": dataset_config.split_version,
+                    "status": "candidate",
                     "stage": stage,
                     "team_name": team_name,
                     "model_version": model_version or "v1.0",
+                    "train_mix": train_mix,
                     "notes": notes,
                     "metrics": metrics,
+                    "subset_metrics": results.get("subset_metrics", {}),
                     "errors": errors,
                     "artifacts": results.get("saved_artifacts", {}),
                 }
                 storage.save_run(run_record)
 
-                st.success(f"🎉 Evaluation Complete! F1-Score: {metrics['f1']:.3f} | Accuracy: {metrics['accuracy'] * 100:.1f}%")
+                st.success(
+                    f"🎉 Evaluation Complete! F1-Score: {metrics['f1'] * 100:.1f}% | "
+                    f"Accuracy: {metrics['accuracy'] * 100:.1f}%"
+                )
 
                 col_res1, col_res2 = st.columns([1, 1])
                 sc = dataset_config.stages[stage]
@@ -524,6 +819,7 @@ def render_pipeline_board(
     storage: StorageManager,
     evaluator: ModelEvaluator,
     dataset_config: DatasetConfig,
+    dataset_mgr: Optional[DatasetManager] = None,
     r2_sync: Optional[R2SyncManager] = None,
 ):
     st.header("🏆 Field Robot Pipeline Simulation")
@@ -537,10 +833,57 @@ def render_pipeline_board(
     col1, col2 = st.columns(2)
     with col1:
         team_name = st.text_input("Pipeline Team Name", placeholder="e.g., Terratron Champions")
-        stage1_file = st.file_uploader("Upload Stage 1 Model (.zip)", type=["zip"], key="p_s1")
+        stage1_file = st.file_uploader("Upload Stage 1 Model (.zip)", type=["zip"], key=f"p_s1_{dataset_config.id}")
     with col2:
         version_label = st.text_input("Pipeline Run Label", placeholder="e.g., Robot Run 1")
-        stage2_file = st.file_uploader("Upload Stage 2 Model (.zip)", type=["zip"], key="p_s2")
+        stage2_file = st.file_uploader("Upload Stage 2 Model (.zip)", type=["zip"], key=f"p_s2_{dataset_config.id}")
+
+    notes = st.text_input(
+        "Pipeline Experiment Notes (optional)",
+        placeholder="e.g., Stage 1 trained on night+default, Stage 2 weighted on orchard blight",
+        key=f"p_notes_{dataset_config.id}",
+    )
+
+    def _pipeline_mix_input(stage_key: str, label: str) -> str:
+        if dataset_mgr is not None:
+            sub_versions = dataset_mgr.get_subset_train_versions(stage_key)
+            opts = [
+                f"{sid}@v{v}"
+                for sid, latest_v in sorted(sub_versions.items())
+                for v in range(1, int(latest_v) + 1)
+            ]
+            chosen = st.multiselect(
+                f"{label} Cohorts (optional)",
+                options=opts,
+                key=f"p_mix_ms_{dataset_config.id}_{stage_key}",
+            )
+            custom = st.text_input(
+                f"{label} Custom Mix (optional)",
+                key=f"p_mix_txt_{dataset_config.id}_{stage_key}",
+            )
+            parts = list(chosen)
+            if custom.strip():
+                parts.append(custom.strip())
+            return " + ".join(parts)
+        return st.text_input(
+            f"{label} Train Mix (optional)",
+            key=f"p_mix_txt_{dataset_config.id}_{stage_key}",
+        ).strip()
+
+    pm1, pm2 = st.columns(2)
+    with pm1:
+        s1_mix = _pipeline_mix_input("stage1", "Stage 1")
+    with pm2:
+        s2_mix = _pipeline_mix_input("stage2", "Stage 2")
+
+    train_mix = " | ".join(
+        part
+        for part in [
+            f"S1: {s1_mix}" if s1_mix else "",
+            f"S2: {s2_mix}" if s2_mix else "",
+        ]
+        if part
+    ) or None
 
     if st.button("🤖 Simulate Field Robot Test", type="primary"):
         if not stage1_file or not stage2_file:
@@ -571,11 +914,20 @@ def render_pipeline_board(
                     "id": run_id,
                     "dataset_id": dataset_config.id,
                     "split_version": dataset_config.split_version,
+                    "status": "candidate",
                     "stage": "pipeline",
                     "team_name": team_name or "Terratron Robot",
                     "model_version": version_label or "Pipeline v1",
-                    "notes": "Cascaded Field Robot Test",
+                    "notes": notes.strip() or "Cascaded Field Robot Test",
+                    "train_mix": train_mix,
+                    "stage1_train_mix": s1_mix or None,
+                    "stage2_train_mix": s2_mix or None,
                     "metrics": pipeline_metrics,
+                    "subset_metrics": pipeline_run.get("subset_metrics", {}),
+                    "stage1_metrics": pipeline_run.get("stage1_metrics", {}),
+                    "stage2_metrics": pipeline_run.get("stage2_metrics", {}),
+                    "stage1_subset_metrics": pipeline_run.get("stage1_subset_metrics", {}),
+                    "stage2_subset_metrics": pipeline_run.get("stage2_subset_metrics", {}),
                     "errors": pipeline_run["errors"],
                     "artifacts": {
                         "stage1": pipeline_run["stage1_result"].get("saved_artifacts", {}),
@@ -584,14 +936,20 @@ def render_pipeline_board(
                 })
 
                 st.success(
-                    f"🎉 Field Robot Test Complete! Combined F1: {pipeline_metrics['f1']:.3f} | "
+                    f"🎉 Field Robot Test Complete! Combined F1: {pipeline_metrics['f1'] * 100:.1f}% | "
                     f"Accuracy: {pipeline_metrics['accuracy'] * 100:.1f}% | "
-                    f"Precision: {pipeline_metrics['precision']:.3f} | "
-                    f"Recall: {pipeline_metrics['recall']:.3f}"
+                    f"Precision: {pipeline_metrics['precision'] * 100:.1f}% | "
+                    f"Recall: {pipeline_metrics['recall'] * 100:.1f}%"
+                )
+                s1_acc = pipeline_metrics.get(
+                    "stage1_acc", pipeline_run.get("stage1_metrics", {}).get("accuracy", 0.0)
+                )
+                s2_acc = pipeline_metrics.get(
+                    "stage2_acc", pipeline_run.get("stage2_metrics", {}).get("accuracy", 0.0)
                 )
                 c1, c2 = st.columns(2)
-                c1.metric("🌿 Stage 1 Accuracy", f"{pipeline_metrics['stage1_acc'] * 100:.1f}%")
-                c2.metric("⚠️ Stage 2 Accuracy", f"{pipeline_metrics['stage2_acc'] * 100:.1f}%")
+                c1.metric("🌿 Stage 1 Accuracy", f"{s1_acc * 100:.1f}%")
+                c2.metric("⚠️ Stage 2 Accuracy", f"{s2_acc * 100:.1f}%")
 
             except Exception as e:
                 st.error(f"Pipeline Execution Error: {str(e)}")
@@ -647,17 +1005,76 @@ def render_dataset_tab(
     dataset_mgr: DatasetManager,
     dataset_config: DatasetConfig,
     registry: DatasetRegistry,
+    storage: Optional[StorageManager] = None,
 ):
     st.header(f"🗂️ Dataset Manager — {dataset_config.icon} {dataset_config.name}")
     st.caption(f"Dataset ID: `{dataset_config.id}` | Current Split Version: **v{dataset_config.split_version}**")
+
+    flash_key = f"dataset_flash_{dataset_config.id}"
+    flash = st.session_state.pop(flash_key, None)
+    if flash:
+        level, msg = flash
+        if level == "success":
+            st.success(msg)
+        elif level == "warning":
+            st.warning(msg)
+        else:
+            st.info(msg)
+
     st.markdown(
-        "Upload new training photos, inspect dataset counts, generate incremental 70/30 train/test splits, "
-        "and download student training packs."
+        "Manage named dataset cohorts (subsets), upload new training photos with duplicate leakage protection, "
+        "assign new photos to Train Only or Expand Test Set, and build blended training packs."
     )
 
+    with st.expander("🏷️ Manage Cohorts (Subsets)", expanded=False):
+        st.caption(
+            "Group photos by collection batch, season, or condition (for example, `default` or `fall_2026`). "
+            "Cohorts enable targeted blended training packs and per-cohort leaderboard breakdowns."
+        )
+        cohort_rows = [
+            {"Slug": sid, "Display Name": sub.name}
+            for sid, sub in dataset_config.subsets.items()
+        ]
+        st.dataframe(pd.DataFrame(cohort_rows), use_container_width=True, hide_index=True)
+
+        with st.form(f"add_cohort_form_{dataset_config.id}", clear_on_submit=True):
+            c_col1, c_col2 = st.columns(2)
+            with c_col1:
+                cohort_name = st.text_input(
+                    "New Cohort Display Name",
+                    placeholder="e.g., Fall 2026 Sunny Day",
+                    key=f"new_cohort_name_{dataset_config.id}",
+                )
+            with c_col2:
+                cohort_slug_input = st.text_input(
+                    "Cohort Slug (optional, auto-slugified if blank)",
+                    placeholder="e.g., fall_2026_sunny",
+                    key=f"new_cohort_slug_{dataset_config.id}",
+                )
+            if st.form_submit_button("➕ Add Cohort"):
+                resolved_slug = (
+                    DatasetRegistry.slugify_subset(cohort_slug_input)
+                    if cohort_slug_input.strip()
+                    else DatasetRegistry.slugify_subset(cohort_name)
+                )
+                try:
+                    updated_cfg = registry.add_subset(
+                        dataset_config.id,
+                        SubsetConfig(subset_id=resolved_slug, name=cohort_name.strip()),
+                    )
+                    dataset_config.subsets = updated_cfg.subsets
+                    st.session_state[flash_key] = (
+                        "success",
+                        f"✅ Added cohort `{resolved_slug}` ({cohort_name.strip()}) to `{dataset_config.id}`!",
+                    )
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Could not add cohort: {exc}")
+
     stage_keys = list(dataset_config.stages.keys())
+    subset_keys = list(dataset_config.subsets.keys()) or ["default"]
     st.subheader("📸 Upload Photos to Dataset")
-    up_col1, up_col2 = st.columns(2)
+    up_col1, up_col2, up_col3 = st.columns(3)
     with up_col1:
         upload_stage = st.selectbox(
             "Dataset Stage",
@@ -672,6 +1089,26 @@ def render_dataset_tab(
             format_func=lambda c: c.replace("_", " ").title(),
             key=f"dataset_upload_class_{dataset_config.id}",
         )
+    with up_col3:
+        upload_subset = st.selectbox(
+            "Cohort (Subset)",
+            options=subset_keys,
+            format_func=lambda sid: (
+                f"{dataset_config.subsets[sid].name} ({sid})"
+                if sid in dataset_config.subsets
+                else sid
+            ),
+            key=f"dataset_upload_subset_{dataset_config.id}",
+        )
+
+    allow_soft_matches = False
+    if is_admin_unlocked():
+        allow_soft_matches = st.checkbox(
+            "Allow soft near-matches (dHash 3–4) on upload",
+            value=False,
+            key=f"allow_soft_matches_{dataset_config.id}",
+            help="Coach override: admits photos with dHash distance 3–4 to locked test photos; exact SHA-256 and near-identical (<= 2) remain strictly blocked.",
+        )
 
     uploaded_photos = st.file_uploader(
         "Select photos to add (.jpg, .jpeg, .png, .webp)",
@@ -685,16 +1122,31 @@ def render_dataset_tab(
             st.warning("Please select at least one photo to upload.")
         else:
             file_payload = [(f.name, f.read()) for f in uploaded_photos]
+            dedup_threshold = 2 if (is_admin_unlocked() and allow_soft_matches) else 4
             saved_count, upload_errors = dataset_mgr.save_uploaded_images(
-                upload_stage, upload_class, file_payload
+                upload_stage,
+                upload_class,
+                file_payload,
+                subset=upload_subset,
+                dedup_hamming_threshold=dedup_threshold,
             )
             if saved_count:
                 st.success(
-                    f"✅ Added {saved_count} photo(s) to `{upload_stage}/{upload_class}`! "
-                    "Click **⚡ Process Incremental Split** below to include them in the training packs and test set."
+                    f"✅ Added {saved_count} photo(s) to `{upload_stage}/{upload_class}` (cohort `{upload_subset}`)! "
+                    "Use **⚙️ Dataset Split & Lifecycle** below to assign them to Train Only or Expand Test Set."
                 )
-            if upload_errors:
-                st.error("Skipped invalid file(s): " + "; ".join(upload_errors))
+            dup_msgs = [
+                err for err in upload_errors
+                if err.startswith("Blocked duplicate") or err.startswith("Skipped near-duplicate")
+            ]
+            other_errs = [err for err in upload_errors if err not in dup_msgs]
+            if dup_msgs:
+                st.warning(
+                    "⚠️ Test-leakage guard blocked/skipped potential duplicate photo(s):\n- "
+                    + "\n- ".join(dup_msgs)
+                )
+            if other_errs:
+                st.error("Skipped invalid file(s): " + "; ".join(other_errs))
 
     st.divider()
     stats = dataset_mgr.get_dataset_stats()
@@ -727,14 +1179,92 @@ def render_dataset_tab(
                         st.rerun()
 
     st.divider()
-    st.subheader("⚙️ Generate 70% Train / 30% Locked Test Splits")
+    current_split = int(dataset_config.split_version or 1)
+    pending_candidates: List[Dict[str, Any]] = []
+    if storage is not None and current_split > 1:
+        pending_candidates = [
+            r
+            for r in storage.load_history()
+            if (r.get("dataset_id") or DatasetRegistry.infer_dataset_id(r.get("stage", ""))) == dataset_config.id
+            and (r.get("status") or "candidate").lower() == "candidate"
+            and int(r.get("split_version", 1) or 1) < current_split
+        ]
+
+    def _run_candidate_migration(target_split: int) -> Dict[str, Any]:
+        progress_bar = st.progress(0.0, text=f"Re-evaluating active candidates for Split v{target_split}...")
+
+        def _on_progress(done: int, total: int, msg: str) -> None:
+            frac = (done / total) if total > 0 else 1.0
+            progress_bar.progress(min(1.0, frac), text=f"({done}/{total}) {msg}")
+
+        gemini_runner = GeminiBenchmarkRunner(dataset_config=dataset_config, r2_sync=dataset_mgr.r2_sync)
+        return reevaluate_candidates_for_new_split(
+            dataset_id=dataset_config.id,
+            dataset_config=dataset_config,
+            storage=storage,
+            dataset_mgr=dataset_mgr,
+            gemini_runner=gemini_runner,
+            progress_callback=_on_progress,
+        )
+
+    if pending_candidates:
+        st.warning(
+            f"⚠️ **Pending Re-evaluations:** {len(pending_candidates)} active Candidate run(s) from earlier split "
+            f"version(s) still need evaluation on **Split v{current_split}**."
+        )
+        if render_admin_gate(f"resume_reeval_{dataset_config.id}"):
+            if st.button(
+                "🔄 Resume Pending Re-evaluations",
+                type="primary",
+                key=f"resume_reeval_btn_{dataset_config.id}",
+            ):
+                if dataset_mgr.r2_sync is not None:
+                    ensure_dataset_synced(dataset_mgr.r2_sync, dataset_config.id, force=True)
+                mig_res = _run_candidate_migration(current_split)
+                summary_msg = (
+                    f"Split v{current_split} resume complete: re-evaluated {mig_res['reevaluated']}, "
+                    f"skipped {mig_res['skipped_existing']}, archived {mig_res['archived_parents']} parent run(s)."
+                )
+                if mig_res["errors"]:
+                    st.session_state[flash_key] = (
+                        "warning",
+                        f"⚠️ {summary_msg} Errors ({len(mig_res['errors'])}): {'; '.join(mig_res['errors'][:3])}",
+                    )
+                else:
+                    st.session_state[flash_key] = ("success", f"✅ {summary_msg}")
+                st.rerun()
+
+    st.subheader("⚙️ Dataset Split & Lifecycle")
     st.write(
-        "Incremental split preserves all existing train/test assignments so leaderboard scores remain comparable, "
-        "while appending newly uploaded photos (downsampled to $448 \\times 448$) and rebuilding student `.zip` packs."
+        "Assign newly uploaded photos either to **Train Only** (preserves the locked test set and current leaderboard) "
+        "or **Expand Test Set** (adds ~30% of new photos to test, bumps Split Version, and re-evaluates active candidates)."
     )
 
+    sp_col1, sp_col2 = st.columns(2)
+    with sp_col1:
+        stage_choice = st.selectbox(
+            "Target Stage",
+            options=["__all__"] + stage_keys,
+            format_func=lambda s: "All Stages" if s == "__all__" else dataset_config.stages[s].name,
+            key=f"split_target_stage_{dataset_config.id}",
+        )
+        target_stage = None if stage_choice == "__all__" else stage_choice
+    with sp_col2:
+        cohort_choice = st.selectbox(
+            "Target Cohort",
+            options=["__all__"] + subset_keys,
+            format_func=lambda sid: (
+                "All Cohorts (Mixed Raw Pool)"
+                if sid == "__all__"
+                else (f"{dataset_config.subsets[sid].name} ({sid})" if sid in dataset_config.subsets else sid)
+            ),
+            key=f"split_target_cohort_{dataset_config.id}",
+        )
+        target_cohort = None if cohort_choice == "__all__" else cohort_choice
+
+    stage_has_test = dataset_mgr.has_test_set(stage=target_stage)
     test_ratio = st.slider(
-        "Test Set Split Ratio",
+        "Test Set Split Ratio (for Test Expansion / Initial Bootstrap)",
         min_value=0.15,
         max_value=0.40,
         value=0.30,
@@ -742,41 +1272,195 @@ def render_dataset_tab(
         key=f"test_ratio_{dataset_config.id}",
     )
 
-    if st.button("⚡ Process Incremental Split (Append New Photos)", type="primary", key=f"inc_split_{dataset_config.id}"):
-        with st.spinner("Processing new photos and updating packs..."):
-            summary = dataset_mgr.process_and_split_dataset(test_ratio=test_ratio, force_resplit=False)
-            dataset_mgr.create_student_training_packs()
-            st.success(f"✅ Incremental split complete (Split v{dataset_mgr.get_split_version()})!")
-            st.json(summary)
+    if st.button(
+        "➕ Add New Photos to Train Only (Keep Test Set Locked)",
+        type="primary" if stage_has_test else "secondary",
+        disabled=not stage_has_test,
+        key=f"train_only_split_{dataset_config.id}",
+    ):
+        try:
+            with st.spinner("Processing new training photos and building cohort delta packs..."):
+                summary = dataset_mgr.process_and_split_dataset(
+                    test_ratio=test_ratio,
+                    mode="train_only",
+                    stage=target_stage,
+                    subset=target_cohort,
+                )
+            new_train_total = sum(s.get("new_train_count", 0) for s in summary.values())
+            st.session_state[flash_key] = (
+                "success",
+                f"✅ Added {new_train_total} new photo(s) to Train Only (Locked test set unchanged on Split v{dataset_mgr.get_split_version()}).",
+            )
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Could not run Train Only split: {exc}")
 
-    with st.expander("⚠️ Admin Only: Force Full Re-Split (New Split Version)", expanded=False):
+    if not stage_has_test:
         st.caption(
-            "Re-shuffles all raw images into a brand-new train/test split and increments the dataset's `split_version`. "
-            "Existing leaderboard runs stay tagged with their previous split version."
+            "Train Only is disabled until the target stage(s) have an initial locked test set. "
+            "Use the initial bootstrap button below first."
         )
-        if render_admin_gate(f"resplit_{dataset_config.id}"):
-            if st.button("🔄 Force Full Re-Split", type="secondary", key=f"force_resplit_{dataset_config.id}"):
-                with st.spinner("Re-splitting entire dataset and bumping split version..."):
-                    summary = dataset_mgr.process_and_split_dataset(test_ratio=test_ratio, force_resplit=True)
-                    dataset_config.split_version = dataset_mgr.get_split_version()
-                    registry.register_dataset(dataset_config)
-                    dataset_mgr.create_student_training_packs()
-                    st.success(f"✅ Full re-split complete! Now on Split v{dataset_config.split_version}.")
-                    st.json(summary)
+        if st.button(
+            "⚡ Bootstrap Initial 70/30 Split",
+            type="primary",
+            key=f"bootstrap_split_{dataset_config.id}",
+        ):
+            prev_split = int(dataset_config.split_version or 1)
+            with st.spinner("Bootstrapping initial 70/30 split and generating cohort packs..."):
+                summary = dataset_mgr.process_and_split_dataset(
+                    test_ratio=test_ratio,
+                    mode="expand_test",
+                    stage=target_stage,
+                    subset=target_cohort,
+                )
+                new_split = int(dataset_mgr.get_split_version())
+                dataset_config.split_version = new_split
+            new_train_total = sum(s.get("new_train_count", 0) for s in summary.values())
+            new_test_total = sum(s.get("new_test_count", 0) for s in summary.values())
+            msg = f"Initial split complete (Split v{new_split}): +{new_train_total} train, +{new_test_total} test photo(s)."
+            if new_split > prev_split and storage is not None:
+                mig_res = _run_candidate_migration(new_split)
+                msg += (
+                    f" Re-evaluated {mig_res['reevaluated']} candidate(s), "
+                    f"archived {mig_res['archived_parents']} old run(s)."
+                )
+                if mig_res["errors"]:
+                    st.session_state[flash_key] = (
+                        "warning",
+                        f"⚠️ {msg} Errors ({len(mig_res['errors'])}): {'; '.join(mig_res['errors'][:3])}",
+                    )
+                    st.rerun()
+            st.session_state[flash_key] = ("success", f"✅ {msg}")
+            st.rerun()
+    else:
+        with st.expander("⚠️ Coach Only: Expand Test Set (Bumps Split Version & Re-evaluates Candidates)", expanded=False):
+            st.caption(
+                "Adds newly uploaded photos across train/test using the ratio above, preserves all existing train/test assignments, "
+                "increments `split_version` when test grows, and re-evaluates active Candidate models."
+            )
+            if render_admin_gate(f"expand_test_{dataset_config.id}"):
+                if st.button(
+                    "🔄 Expand Test Set (70/30 Split on New Photos)",
+                    type="primary",
+                    key=f"expand_test_btn_{dataset_config.id}",
+                ):
+                    prev_split = int(dataset_config.split_version or 1)
+                    with st.spinner("Expanding split and generating cohort delta packs..."):
+                        summary = dataset_mgr.process_and_split_dataset(
+                            test_ratio=test_ratio,
+                            mode="expand_test",
+                            stage=target_stage,
+                            subset=target_cohort,
+                        )
+                        new_split = int(dataset_mgr.get_split_version())
+                        dataset_config.split_version = new_split
+                    new_train_total = sum(s.get("new_train_count", 0) for s in summary.values())
+                    new_test_total = sum(s.get("new_test_count", 0) for s in summary.values())
+                    msg = f"Split v{new_split}: +{new_train_total} train, +{new_test_total} test photo(s)."
+                    if new_split > prev_split and storage is not None:
+                        mig_res = _run_candidate_migration(new_split)
+                        msg += (
+                            f" Re-evaluated {mig_res['reevaluated']} candidate(s), "
+                            f"archived {mig_res['archived_parents']} old run(s)."
+                        )
+                        if mig_res["errors"]:
+                            st.session_state[flash_key] = (
+                                "warning",
+                                f"⚠️ {msg} Errors ({len(mig_res['errors'])}): {'; '.join(mig_res['errors'][:3])}",
+                            )
+                            st.rerun()
+                    st.session_state[flash_key] = ("success", f"✅ {msg}")
+                    st.rerun()
 
     st.divider()
-    st.subheader("📦 Download Student Training Packs")
-    pack_cols = st.columns(max(1, len(stage_keys)))
-    for idx, skey in enumerate(stage_keys):
+    st.subheader("📦 Blended Training Pack Builder")
+    st.caption(
+        "Choose cumulative cohort versions (or `0` to exclude) for each stage, preview class & cohort balance locally, "
+        "and build a downloadable `.zip` pack without downloading unused cohorts."
+    )
+    for skey in stage_keys:
         sc = dataset_config.stages[skey]
-        with pack_cols[idx]:
-            render_training_pack_download(
-                dataset_mgr,
-                stage=skey,
-                label=f"📥 Download {sc.name} Pack (.zip)",
-                key=f"dl_admin_{dataset_config.id}_{skey}",
-                empty_message=f"{sc.name} training pack not generated yet.",
-            )
+        with st.container(border=True):
+            st.markdown(f"#### {sc.name} (`{skey}`)")
+            avail_versions = dataset_mgr.get_subset_train_versions(skey)
+            if not avail_versions:
+                render_training_pack_download(
+                    dataset_mgr,
+                    stage=skey,
+                    label=f"📥 Download {sc.name} Pack (.zip)",
+                    key=f"dl_admin_{dataset_config.id}_{skey}",
+                    empty_message=f"{sc.name} training pack not generated yet.",
+                )
+            else:
+                ordered_sids = [sid for sid in dataset_config.subsets if sid in avail_versions] + [
+                    sid for sid in avail_versions if sid not in dataset_config.subsets
+                ]
+                selected_mix: Dict[str, int] = {}
+                c_cols = st.columns(min(3, max(1, len(ordered_sids))))
+                for idx, sid in enumerate(ordered_sids):
+                    max_ver = int(avail_versions[sid])
+                    label_name = dataset_config.subsets[sid].name if sid in dataset_config.subsets else sid
+                    with c_cols[idx % len(c_cols)]:
+                        chosen_ver = st.selectbox(
+                            f"{label_name} (`{sid}`)",
+                            options=list(range(0, max_ver + 1)),
+                            index=max_ver,
+                            format_func=lambda v: "0 (Exclude)" if v == 0 else f"v{v} (Through v{v})",
+                            key=f"blend_ver_{dataset_config.id}_{skey}_{sid}",
+                        )
+                        if chosen_ver > 0:
+                            selected_mix[sid] = int(chosen_ver)
+
+                preview = dataset_mgr.get_blended_pack_preview(skey, selected_mix)
+                total_imgs = int(preview.get("total_images", 0))
+                if total_imgs <= 0:
+                    st.info("Select at least one cohort version > 0 to preview balance and build a training pack.")
+                else:
+                    mix_str = " + ".join(f"{sid}@v{ver}" for sid, ver in sorted(selected_mix.items()))
+                    st.markdown(f"**Cohort Balance Preview** — Total: **{total_imgs}** training photos (`{mix_str}`)")
+                    preview_rows = []
+                    for sid, info in preview.get("subsets", {}).items():
+                        row_d: Dict[str, Any] = {
+                            "Cohort": f"{dataset_config.subsets[sid].name} ({sid})" if sid in dataset_config.subsets else sid,
+                            "Version": f"v{info['version']}",
+                            "Images": info["count"],
+                            "Share": f"{info['share_pct']:.1f}%",
+                        }
+                        for cls_name, cls_cnt in info.get("classes", {}).items():
+                            row_d[cls_name] = cls_cnt
+                        preview_rows.append(row_d)
+                    st.dataframe(pd.DataFrame(preview_rows), use_container_width=True, hide_index=True)
+
+                    cache_key = f"blended_pack_{dataset_config.id}_{skey}"
+                    if st.button(
+                        "🔨 Build Blended Pack (.zip)",
+                        type="primary",
+                        key=f"build_blend_btn_{dataset_config.id}_{skey}",
+                    ):
+                        with st.spinner(f"Building blended training pack ({mix_str})..."):
+                            zip_bytes, built_label = dataset_mgr.build_blended_training_pack(skey, selected_mix)
+                            st.session_state[cache_key] = (zip_bytes, built_label)
+
+                    cached_pack = st.session_state.get(cache_key)
+                    if isinstance(cached_pack, tuple) and len(cached_pack) == 2:
+                        zip_bytes, built_label = cached_pack
+                        if built_label != mix_str:
+                            st.caption(
+                                f"Note: Cached download below was built for `{built_label}`. "
+                                f"Click **🔨 Build Blended Pack (.zip)** to rebuild for `{mix_str}`."
+                            )
+                        else:
+                            st.caption(
+                                f"Ready: `{built_label}` — select or enter `{built_label}` as Train Mix on **📤 Submit Model**."
+                            )
+                        safe_fname = f"{skey}__{built_label.replace(' + ', '__').replace('@', '_')}_train.zip"
+                        st.download_button(
+                            label=f"📥 Download {sc.name} Blended Pack ({built_label})",
+                            data=zip_bytes,
+                            file_name=safe_fname,
+                            mime="application/zip",
+                            key=f"dl_blend_{dataset_config.id}_{skey}",
+                        )
 
     st.divider()
     with st.expander("🤖 Coach Reference: Gemini Foundation Model Benchmarks", expanded=False):
@@ -862,7 +1546,7 @@ def render_dataset_tab(
                             )
                             st.success(
                                 f"✅ {bench_res['model_name']} Recorded! "
-                                f"F1: {bench_res['metrics']['f1']:.3f} | Accuracy: {bench_res['metrics']['accuracy'] * 100:.1f}%"
+                                f"F1: {bench_res['metrics']['f1'] * 100:.1f}% | Accuracy: {bench_res['metrics']['accuracy'] * 100:.1f}%"
                             )
                             st.json(bench_res["metrics"])
                     except Exception as e:
@@ -967,6 +1651,11 @@ def render_sidebar(r2_sync: R2SyncManager, registry: DatasetRegistry) -> Dataset
 
 
 def main():
+    st.set_page_config(
+        page_title="MIPS: Machine Learning Leaderboard",
+        page_icon="🌿",
+        layout="wide",
+    )
     r2_sync = get_r2_sync()
     registry = DatasetRegistry(datasets_dir="data/datasets", r2_sync=r2_sync)
     active_dataset = render_sidebar(r2_sync, registry)
@@ -1027,7 +1716,13 @@ def main():
 
     if active_dataset.has_pipeline:
         with tabs[tab_idx]:
-            render_pipeline_board(storage, evaluator, dataset_config=active_dataset, r2_sync=r2_sync)
+            render_pipeline_board(
+                storage,
+                evaluator,
+                dataset_config=active_dataset,
+                dataset_mgr=dataset_mgr,
+                r2_sync=r2_sync,
+            )
         tab_idx += 1
 
     with tabs[tab_idx]:
@@ -1035,7 +1730,7 @@ def main():
     tab_idx += 1
 
     with tabs[tab_idx]:
-        render_dataset_tab(dataset_mgr, dataset_config=active_dataset, registry=registry)
+        render_dataset_tab(dataset_mgr, dataset_config=active_dataset, registry=registry, storage=storage)
 
 
 if __name__ == "__main__":

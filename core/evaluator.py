@@ -1,5 +1,6 @@
 import gc
 import io
+import json
 import os
 import re
 import shutil
@@ -11,6 +12,114 @@ import numpy as np
 from PIL import Image
 
 from core.dataset_config import DatasetConfig
+
+
+def load_subset_lookup(
+    test_dir: str,
+    manifest_path: Optional[str] = None,
+    stage: Optional[str] = None,
+) -> Dict[str, str]:
+    """Load stem-normalized {f'{stage}/{cls}/{stem}': subset_id} mapping from split_manifest.json."""
+    resolved_path: Optional[str] = None
+    if manifest_path is not None:
+        if not os.path.exists(manifest_path):
+            return {}
+        resolved_path = manifest_path
+    else:
+        norm_dir = os.path.normpath(test_dir)
+        candidates = [
+            os.path.join(os.path.dirname(norm_dir), "split_manifest.json"),
+            os.path.join(os.path.dirname(os.path.dirname(norm_dir)), "split_manifest.json"),
+        ]
+        for cand in candidates:
+            if os.path.exists(cand):
+                resolved_path = cand
+                break
+        if resolved_path is None:
+            return {}
+
+    try:
+        with open(resolved_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return {}
+
+    if not isinstance(data, dict):
+        return {}
+
+    lookup: Dict[str, str] = {}
+    raw_entries = data.get("entries")
+    if isinstance(raw_entries, dict):
+        for key, entry in raw_entries.items():
+            if not isinstance(entry, dict):
+                continue
+            parts = str(key).split("/", 2)
+            if len(parts) != 3:
+                continue
+            stage_key, cls, fname = parts
+            if stage is not None and stage_key != stage:
+                continue
+            stem = os.path.splitext(fname)[0]
+            lookup[f"{stage_key}/{cls}/{stem}"] = str(entry.get("subset") or "default")
+    elif isinstance(data.get("assignments"), dict):
+        for key in data["assignments"]:
+            parts = str(key).split("/", 2)
+            if len(parts) != 3:
+                continue
+            stage_key, cls, fname = parts
+            if stage is not None and stage_key != stage:
+                continue
+            stem = os.path.splitext(fname)[0]
+            lookup[f"{stage_key}/{cls}/{stem}"] = "default"
+    return lookup
+
+
+def compute_subset_grouped_metrics(
+    records: List[Dict[str, Any]],
+) -> Dict[str, Dict[str, Any]]:
+    """Group {true_idx, pred_idx, subset} records by subset and compute binary metrics."""
+    grouped: Dict[str, Tuple[List[int], List[int]]] = {}
+    for rec in records:
+        subset_id = str(rec.get("subset") or "default")
+        if subset_id not in grouped:
+            grouped[subset_id] = ([], [])
+        grouped[subset_id][0].append(int(rec["true_idx"]))
+        grouped[subset_id][1].append(int(rec["pred_idx"]))
+
+    return {
+        subset_id: ModelEvaluator.compute_binary_metrics(y_t, y_p)
+        for subset_id, (y_t, y_p) in sorted(grouped.items())
+    }
+
+
+def select_stratified_errors(
+    errors: List[Dict[str, Any]],
+    per_subset: int = 6,
+    top_overall: int = 10,
+) -> List[Dict[str, Any]]:
+    """Retain up to `per_subset` errors per cohort plus top `top_overall` highest-confidence errors."""
+    sorted_errs = sorted(errors, key=lambda x: x.get("confidence", 0.0), reverse=True)
+    selected: List[Dict[str, Any]] = []
+    seen: set = set()
+    counts_by_subset: Dict[str, int] = {}
+
+    for err in sorted_errs:
+        sub = str(err.get("subset") or "default")
+        if counts_by_subset.get(sub, 0) < per_subset:
+            key = (err.get("stage"), err.get("true_label"), err.get("filename"))
+            if key not in seen:
+                seen.add(key)
+                selected.append(err)
+                counts_by_subset[sub] = counts_by_subset.get(sub, 0) + 1
+
+    for err in sorted_errs[:top_overall]:
+        key = (err.get("stage"), err.get("true_label"), err.get("filename"))
+        if key not in seen:
+            seen.add(key)
+            selected.append(err)
+
+    selected.sort(key=lambda x: x.get("confidence", 0.0), reverse=True)
+    return selected
 
 
 class ModelEvaluator:
@@ -27,9 +136,11 @@ class ModelEvaluator:
         self,
         test_dataset_dir: str = "data/test_dataset",
         dataset_config: Optional[DatasetConfig] = None,
+        manifest_path: Optional[str] = None,
     ) -> None:
         self.test_dataset_dir = test_dataset_dir
         self.dataset_config = dataset_config
+        self.manifest_path = manifest_path
 
     def _get_stage_classes(self, stage: str) -> Tuple[str, str]:
         """Return (pos_class, neg_class) for a stage from dataset_config or STAGE_TARGETS."""
@@ -154,8 +265,8 @@ class ModelEvaluator:
             arr = (arr / 127.5) - 1.0
             return np.expand_dims(arr, axis=0)
 
+    @staticmethod
     def compute_binary_metrics(
-        self,
         y_true: List[int],
         y_pred: List[int],
         class_names: Optional[List[str]] = None,
@@ -297,6 +408,11 @@ class ModelEvaluator:
         save_dir: Optional[str] = None,
     ) -> Dict[str, Any]:
         pos_class, neg_class = self._get_stage_classes(stage)
+        subset_lookup = load_subset_lookup(
+            self.test_dataset_dir,
+            manifest_path=self.manifest_path,
+            stage=stage,
+        )
 
         try:
             with tempfile.TemporaryDirectory() as temp_dir:
@@ -308,6 +424,7 @@ class ModelEvaluator:
                 # Gather test samples
                 y_true: List[int] = []
                 y_pred: List[int] = []
+                eval_records: List[Dict[str, Any]] = []
                 errors: List[Dict[str, Any]] = []
 
                 for cls_name, true_binary in [(neg_class, 0), (pos_class, 1)]:
@@ -319,6 +436,8 @@ class ModelEvaluator:
                         if not fname.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
                             continue
                         img_path = os.path.join(cls_folder, fname)
+                        stem = os.path.splitext(fname)[0]
+                        img_subset = subset_lookup.get(f"{stage}/{cls_name}/{stem}", "default")
                         try:
                             arr = self.preprocess_image(img_path)
                             preds = predict_fn(arr)[0]
@@ -328,6 +447,11 @@ class ModelEvaluator:
 
                             y_true.append(true_binary)
                             y_pred.append(pred_binary)
+                            eval_records.append({
+                                "true_idx": true_binary,
+                                "pred_idx": pred_binary,
+                                "subset": img_subset,
+                            })
 
                             if pred_binary != true_binary:
                                 errors.append({
@@ -337,6 +461,7 @@ class ModelEvaluator:
                                     "predicted_label": pos_class if pred_binary == 1 else neg_class,
                                     "confidence": round(confidence, 4),
                                     "error_type": "False Positive" if pred_binary == 1 else "False Negative",
+                                    "subset": img_subset,
                                 })
                         except Exception:
                             continue
@@ -347,13 +472,15 @@ class ModelEvaluator:
                     )
 
                 metrics = self.compute_binary_metrics(y_true, y_pred, class_names=[neg_class, pos_class])
-                errors.sort(key=lambda x: x["confidence"], reverse=True)
+                subset_metrics = compute_subset_grouped_metrics(eval_records)
+                stratified_errors = select_stratified_errors(errors)
 
                 result: Dict[str, Any] = {
                     "stage": stage,
                     "labels": labels,
                     "metrics": metrics,
-                    "errors": errors[:10],
+                    "subset_metrics": subset_metrics,
+                    "errors": stratified_errors,
                 }
 
                 if save_dir:

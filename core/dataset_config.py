@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional
 from core.r2_sync import R2SyncManager
 
 SLUG_PATTERN = re.compile(r"^[a-z0-9_-]+$")
+SUBSET_SLUG_PATTERN = re.compile(r"^[a-z0-9]+(?:_[a-z0-9]+)*$")
 
 
 @dataclass
@@ -48,6 +49,27 @@ class StageConfig:
 
 
 @dataclass
+class SubsetConfig:
+    """Configuration for a named cohort (subset) within a dataset."""
+
+    subset_id: str
+    name: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "subset_id": self.subset_id,
+            "name": self.name,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "SubsetConfig":
+        return cls(
+            subset_id=str(data["subset_id"]),
+            name=str(data["name"]),
+        )
+
+
+@dataclass
 class DatasetConfig:
     """Configuration for an isolated MIPS dataset and its classification stages."""
 
@@ -58,6 +80,11 @@ class DatasetConfig:
     stages: Dict[str, StageConfig] = field(default_factory=dict)
     has_pipeline: bool = False
     split_version: int = 1
+    subsets: Dict[str, SubsetConfig] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not self.subsets:
+            self.subsets = {"default": SubsetConfig("default", "Default Cohort")}
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -68,12 +95,17 @@ class DatasetConfig:
             "stages": {k: v.to_dict() for k, v in self.stages.items()},
             "has_pipeline": self.has_pipeline,
             "split_version": self.split_version,
+            "subsets": {sid: s.to_dict() for sid, s in self.subsets.items()},
         }
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "DatasetConfig":
         raw_stages = data.get("stages", {})
         stages = {k: StageConfig.from_dict(v) for k, v in raw_stages.items()}
+        raw_subsets = data.get("subsets") or {}
+        subsets = {k: SubsetConfig.from_dict(v) for k, v in raw_subsets.items()}
+        if not subsets:
+            subsets = {"default": SubsetConfig("default", "Default Cohort")}
         return cls(
             id=data["id"],
             name=data["name"],
@@ -82,6 +114,7 @@ class DatasetConfig:
             stages=stages,
             has_pipeline=bool(data.get("has_pipeline", False)),
             split_version=int(data.get("split_version", 1)),
+            subsets=subsets,
         )
 
 
@@ -153,6 +186,16 @@ class DatasetRegistry:
     def slugify(text: str) -> str:
         slug = re.sub(r"[^a-z0-9_-]+", "_", text.strip().lower())
         slug = re.sub(r"_+", "_", slug).strip("_-")
+        return slug
+
+    @staticmethod
+    def validate_subset_slug(value: str) -> bool:
+        return bool(value and SUBSET_SLUG_PATTERN.match(value))
+
+    @staticmethod
+    def slugify_subset(text: str) -> str:
+        slug = re.sub(r"[^a-z0-9]+", "_", text.strip().lower())
+        slug = re.sub(r"_+", "_", slug).strip("_")
         return slug
 
     @classmethod
@@ -227,3 +270,27 @@ class DatasetRegistry:
             return
         ds.split_version = split_version
         self._write_config(ds, push_r2=True)
+
+    def add_subset(self, dataset_id: str, subset: SubsetConfig) -> DatasetConfig:
+        if self.r2_sync and self.r2_sync.is_configured():
+            self.r2_sync.pull_file(
+                f"datasets/{dataset_id}/config.json",
+                self._config_path(dataset_id),
+            )
+        ds = self.get_dataset(dataset_id)
+        if ds is None:
+            raise ValueError(f"Unknown dataset '{dataset_id}'.")
+        if not self.validate_subset_slug(subset.subset_id):
+            raise ValueError(
+                f"Invalid subset_id '{subset.subset_id}'. Use lowercase alphanumeric words separated by single underscores."
+            )
+        if subset.subset_id in ds.subsets:
+            raise ValueError(f"Subset '{subset.subset_id}' already exists on dataset '{dataset_id}'.")
+        if not (subset.name and subset.name.strip()):
+            raise ValueError("Subset name cannot be blank.")
+        ds.subsets[subset.subset_id] = SubsetConfig(
+            subset_id=subset.subset_id,
+            name=subset.name.strip(),
+        )
+        self._write_config(ds, push_r2=True)
+        return ds

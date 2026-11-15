@@ -1,13 +1,16 @@
 import base64
+import hashlib
 import io
 import json
 import os
 import re
 import urllib.request
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from PIL import Image
 
 from core.dataset_config import DatasetConfig
+from core.evaluator import ModelEvaluator, compute_subset_grouped_metrics, load_subset_lookup
 
 
 class GeminiBenchmarkRunner:
@@ -197,29 +200,119 @@ class GeminiBenchmarkRunner:
         with open(self.cache_file, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
 
-    def get_stage_benchmarks(self, stage: str) -> List[Dict[str, Any]]:
-        """Return cached benchmark entries for a stage (supports both legacy single-entry and multi-preset caches)."""
-        stage_data = None
+    _RESERVED_CACHE_KEYS = ("presets", "predictions_by_image")
+
+    def _load_raw_stage_data(self, stage: str) -> Any:
         if self.dataset_config is not None:
             path = self._stage_cache_path(stage)
             if os.path.exists(path):
                 try:
                     with open(path, "r", encoding="utf-8") as f:
-                        stage_data = json.load(f)
+                        return json.load(f)
                 except Exception:
-                    stage_data = None
-            elif self.dataset_config.id in ("invasive_plants", "tutorial_cat"):
-                stage_data = self.load_cache().get(stage)
-        else:
-            stage_data = self.load_cache().get(stage)
+                    return None
+            if self.dataset_config.id in ("invasive_plants", "tutorial_cat"):
+                return self.load_cache().get(stage)
+            return None
+        return self.load_cache().get(stage)
 
+    def _normalize_stage_data(self, raw_stage_data: Any) -> Dict[str, Any]:
+        """Normalize legacy single-entry, legacy flat multi-preset, and versioned stage caches."""
+        presets_out: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        preds_by_image: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        if not isinstance(raw_stage_data, dict):
+            return {"presets": presets_out, "predictions_by_image": preds_by_image}
+
+        raw_preds = raw_stage_data.get("predictions_by_image")
+        if isinstance(raw_preds, dict):
+            for bkey, bval in raw_preds.items():
+                if isinstance(bval, dict):
+                    preds_by_image[str(bkey)] = {
+                        str(ik): dict(iv) for ik, iv in bval.items() if isinstance(iv, dict)
+                    }
+
+        def _insert_entry(preset_key: str, entry: Dict[str, Any]) -> None:
+            norm = dict(entry)
+            sv = int(norm.get("split_version", 1))
+            norm["split_version"] = sv
+            norm.setdefault("status", "candidate")
+            presets_out.setdefault(preset_key, {})[f"v{sv}"] = norm
+
+        if "metrics" in raw_stage_data:
+            fallback_preset = str(raw_stage_data.get("preset") or "flash_lite")
+            _insert_entry(fallback_preset, raw_stage_data)
+            return {"presets": presets_out, "predictions_by_image": preds_by_image}
+
+        # Scan legacy top-level preset keys first (excluding reserved container keys)
+        for key, val in raw_stage_data.items():
+            if key in self._RESERVED_CACHE_KEYS or not isinstance(val, dict):
+                continue
+            _insert_entry(str(key), val)
+
+        # Merge canonical nested presets container (presets[preset][vN])
+        raw_presets = raw_stage_data.get("presets")
+        if isinstance(raw_presets, dict):
+            for pkey, pversions in raw_presets.items():
+                if not isinstance(pversions, dict):
+                    continue
+                if "metrics" in pversions:
+                    _insert_entry(str(pkey), pversions)
+                else:
+                    for ventry in pversions.values():
+                        if isinstance(ventry, dict):
+                            _insert_entry(str(pkey), ventry)
+
+        return {"presets": presets_out, "predictions_by_image": preds_by_image}
+
+    def get_stage_benchmarks(
+        self, stage: str, split_version: Optional[int] = None
+    ) -> List[Dict[str, Any]]:
+        """Return cached benchmark entries for a stage, optionally filtered to a split version."""
+        stage_data = self._load_raw_stage_data(stage)
         if not stage_data:
             return []
-        if "metrics" in stage_data:
-            return [stage_data]
-        ordered_keys = [k for k in self.BENCHMARK_PRESETS if k in stage_data]
-        extra_keys = [k for k in stage_data if k not in self.BENCHMARK_PRESETS]
-        return [stage_data[k] for k in ordered_keys + extra_keys if isinstance(stage_data[k], dict)]
+
+        norm = self._normalize_stage_data(stage_data)
+        presets_dict = norm["presets"]
+        ordered_keys = [k for k in self.BENCHMARK_PRESETS if k in presets_dict]
+        extra_keys = [
+            k
+            for k in presets_dict
+            if k not in self.BENCHMARK_PRESETS and k not in self._RESERVED_CACHE_KEYS
+        ]
+
+        results: List[Dict[str, Any]] = []
+        for pkey in ordered_keys + extra_keys:
+            versions = presets_dict[pkey]
+            sorted_entries = sorted(
+                versions.values(),
+                key=lambda e: int(e.get("split_version", 1)),
+                reverse=True,
+            )
+            for entry in sorted_entries:
+                if split_version is None or int(entry.get("split_version", 1)) == int(split_version):
+                    results.append(entry)
+        return results
+
+    def archive_split_version(self, stage: str, max_split_version: int) -> None:
+        """Idempotently mark candidate Gemini benchmarks with split_version <= max_split_version archival."""
+        raw_stage_data = self._load_raw_stage_data(stage)
+        if not raw_stage_data:
+            return
+
+        norm_stage = self._normalize_stage_data(raw_stage_data)
+        changed = False
+        for pversions in norm_stage["presets"].values():
+            for entry in pversions.values():
+                if (
+                    entry.get("status", "candidate") == "candidate"
+                    and int(entry.get("split_version", 1)) <= int(max_split_version)
+                ):
+                    entry["status"] = "archival"
+                    changed = True
+
+        if changed:
+            self.save_stage_cache(stage, norm_stage)
 
     def _classify_with_generate_content(
         self, client: Any, types: Any, model: str, pil_img: Image.Image, sys_instruction: str
@@ -317,10 +410,6 @@ class GeminiBenchmarkRunner:
         preset: str = "flash_lite",
         custom_prompt: Optional[str] = None,
     ) -> Dict[str, Any]:
-        if not self.api_key:
-            raise ValueError(
-                "GEMINI_API_KEY is not set. Please set GEMINI_API_KEY in .streamlit/secrets.toml or your environment."
-            )
         pos_class, neg_class = self._get_stage_classes(stage)
         if preset not in self.BENCHMARK_PRESETS:
             raise ValueError(f"Unknown Gemini benchmark preset: {preset}")
@@ -329,24 +418,28 @@ class GeminiBenchmarkRunner:
         model = preset_cfg["model"]
         api_type = preset_cfg["api_type"]
 
-        from google import genai
-        from google.genai import types
-
-        client_kwargs: Dict[str, Any] = {"api_key": self.api_key}
-        if api_type == "decisions":
-            client_kwargs["http_options"] = {"api_version": "v1beta"}
-        client = genai.Client(**client_kwargs)
-
         default_prompt = self.get_default_prompt(stage, api_type=api_type)
         prompt_used = (custom_prompt or "").strip() or default_prompt
         sys_instruction = (custom_prompt or "").strip() or self.get_system_instruction(stage)
+        prompt_hash = hashlib.sha256((prompt_used or "").encode("utf-8")).hexdigest()[:12]
 
         stage_dir = os.path.join(test_images_dir, stage)
         if not os.path.exists(stage_dir):
             raise FileNotFoundError(f"Test directory not found: {stage_dir}")
 
+        subset_lookup = load_subset_lookup(test_images_dir, stage=stage)
+        norm_stage = self._normalize_stage_data(self._load_raw_stage_data(stage))
+        pred_bucket = f"{preset}__{prompt_hash}"
+        image_preds: Dict[str, Dict[str, Any]] = dict(
+            norm_stage["predictions_by_image"].get(pred_bucket, {})
+        )
+
+        client: Any = None
+        genai_types: Any = None
+
         y_true: List[int] = []
         y_pred: List[int] = []
+        eval_records: List[Dict[str, Any]] = []
         errors: List[Dict[str, Any]] = []
 
         for cls_name, true_binary in [(neg_class, 0), (pos_class, 1)]:
@@ -358,25 +451,57 @@ class GeminiBenchmarkRunner:
                 if not fname.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
                     continue
                 img_path = os.path.join(cls_folder, fname)
+                stem = Path(fname).stem
+                img_subset = subset_lookup.get(f"{stage}/{cls_name}/{stem}", "default")
+                cache_key = f"{cls_name}/{stem}.jpg"
                 try:
-                    with Image.open(img_path) as pil_img:
-                        if api_type == "decisions":
-                            pred_label, conf, reasoning = self._classify_with_decisions(
-                                client,
-                                model,
-                                pil_img,
-                                stage,
-                                instructions_override=(custom_prompt or "").strip() or None,
-                            )
-                        else:
-                            pred_label, conf, reasoning = self._classify_with_generate_content(
-                                client, types, model, pil_img, sys_instruction
-                            )
+                    if cache_key in image_preds:
+                        cached = image_preds[cache_key]
+                        pred_label = str(cached.get("predicted_label", "")).lower()
+                        conf = float(cached.get("confidence", 0.90))
+                        reasoning = str(cached.get("reasoning", ""))
+                    else:
+                        if client is None:
+                            if not self.api_key:
+                                raise ValueError(
+                                    "GEMINI_API_KEY is not set. Please set GEMINI_API_KEY in .streamlit/secrets.toml or your environment."
+                                )
+                            from google import genai
+                            from google.genai import types as genai_types
+
+                            client_kwargs: Dict[str, Any] = {"api_key": self.api_key}
+                            if api_type == "decisions":
+                                client_kwargs["http_options"] = {"api_version": "v1beta"}
+                            client = genai.Client(**client_kwargs)
+
+                        with Image.open(img_path) as pil_img:
+                            if api_type == "decisions":
+                                pred_label, conf, reasoning = self._classify_with_decisions(
+                                    client,
+                                    model,
+                                    pil_img,
+                                    stage,
+                                    instructions_override=(custom_prompt or "").strip() or None,
+                                )
+                            else:
+                                pred_label, conf, reasoning = self._classify_with_generate_content(
+                                    client, genai_types, model, pil_img, sys_instruction
+                                )
+                        image_preds[cache_key] = {
+                            "predicted_label": pred_label,
+                            "confidence": conf,
+                            "reasoning": reasoning,
+                        }
 
                     pred_binary = 1 if pred_label == pos_class else 0
 
                     y_true.append(true_binary)
                     y_pred.append(pred_binary)
+                    eval_records.append({
+                        "true_idx": true_binary,
+                        "pred_idx": pred_binary,
+                        "subset": img_subset,
+                    })
 
                     if pred_binary != true_binary:
                         errors.append({
@@ -387,20 +512,16 @@ class GeminiBenchmarkRunner:
                             "confidence": round(conf, 4),
                             "reasoning": reasoning,
                             "error_type": "False Positive" if pred_binary == 1 else "False Negative",
+                            "subset": img_subset,
                         })
+                except ValueError:
+                    raise
                 except Exception:
                     continue
 
-        tp = sum(1 for yt, yp in zip(y_true, y_pred) if yt == 1 and yp == 1)
-        fp = sum(1 for yt, yp in zip(y_true, y_pred) if yt == 0 and yp == 1)
-        tn = sum(1 for yt, yp in zip(y_true, y_pred) if yt == 0 and yp == 0)
-        fn = sum(1 for yt, yp in zip(y_true, y_pred) if yt == 1 and yp == 0)
-        total = len(y_true)
-
-        acc = (tp + tn) / total if total > 0 else 0.0
-        prec = tp / (tp + fp) if (tp + fp) > 0 else 0.0
-        rec = tp / (tp + fn) if (tp + fn) > 0 else 0.0
-        f1 = (2 * prec * rec) / (prec + rec) if (prec + rec) > 0 else 0.0
+        metrics = ModelEvaluator.compute_binary_metrics(y_true, y_pred)
+        subset_metrics = compute_subset_grouped_metrics(eval_records)
+        split_version = int(self.dataset_config.split_version) if self.dataset_config is not None else 1
 
         benchmark_result = {
             "stage": stage,
@@ -409,36 +530,15 @@ class GeminiBenchmarkRunner:
             "model_id": model,
             "version": preset_cfg["version"],
             "prompt": prompt_used,
-            "metrics": {
-                "accuracy": round(acc, 4),
-                "precision": round(prec, 4),
-                "recall": round(rec, 4),
-                "f1": round(f1, 4),
-                "tp": tp,
-                "fp": fp,
-                "tn": tn,
-                "fn": fn,
-                "total_samples": total,
-            },
+            "split_version": split_version,
+            "status": "candidate",
+            "metrics": metrics,
+            "subset_metrics": subset_metrics,
             "errors": errors,
         }
 
-        # Save to cache under stage[preset]
-        existing_stage: Any = None
-        if self.dataset_config is not None:
-            path = self._stage_cache_path(stage)
-            if os.path.exists(path):
-                try:
-                    with open(path, "r", encoding="utf-8") as f:
-                        existing_stage = json.load(f)
-                except Exception:
-                    existing_stage = None
-        else:
-            existing_stage = self.load_cache().get(stage)
-
-        if not isinstance(existing_stage, dict) or "metrics" in existing_stage:
-            existing_stage = {}
-        existing_stage[preset] = benchmark_result
-        self.save_stage_cache(stage, existing_stage)
+        norm_stage["presets"].setdefault(preset, {})[f"v{split_version}"] = benchmark_result
+        norm_stage["predictions_by_image"][pred_bucket] = image_preds
+        self.save_stage_cache(stage, norm_stage)
 
         return benchmark_result

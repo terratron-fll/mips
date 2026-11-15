@@ -82,3 +82,94 @@ def test_register_dataset_persists_per_dataset_config_and_pushes_to_r2(tmp_path)
     loaded = registry2.get_dataset("pollinators")
     assert loaded is not None
     assert loaded.stages["stage1"].pos_label == "bee"
+
+
+def test_subset_config_and_default_seeding():
+    import pytest
+    from core.dataset_config import DatasetConfig, DatasetRegistry, StageConfig, SubsetConfig
+
+    sub = SubsetConfig(subset_id="field_a", name="Field A")
+    assert sub.to_dict() == {"subset_id": "field_a", "name": "Field A"}
+    assert SubsetConfig.from_dict({"subset_id": "field_a", "name": "Field A"}) == sub
+
+    ds = DatasetConfig(
+        id="weed-cam-1",
+        name="Weed Cam",
+        stages={
+            "stage-1": StageConfig(
+                stage_id="stage-1", name="Stage 1", pos_label="pos-1", neg_label="neg"
+            )
+        },
+    )
+    assert "default" in ds.subsets
+    assert ds.subsets["default"] == SubsetConfig("default", "Default Cohort")
+
+    raw = ds.to_dict()
+    assert raw["subsets"] == {"default": {"subset_id": "default", "name": "Default Cohort"}}
+
+    legacy_raw = dict(raw)
+    legacy_raw.pop("subsets")
+    reloaded = DatasetConfig.from_dict(legacy_raw)
+    assert reloaded.subsets == {"default": SubsetConfig("default", "Default Cohort")}
+
+    empty_raw = dict(raw)
+    empty_raw["subsets"] = {}
+    reloaded_empty = DatasetConfig.from_dict(empty_raw)
+    assert reloaded_empty.subsets == {"default": SubsetConfig("default", "Default Cohort")}
+
+    assert DatasetRegistry.validate_slug("weed-cam-1") is True
+    assert DatasetRegistry.validate_subset_slug("night_rain_2") is True
+    assert DatasetRegistry.validate_subset_slug("night__rain") is False
+    assert DatasetRegistry.validate_subset_slug("night-rain") is False
+    assert DatasetRegistry.validate_subset_slug("") is False
+
+    assert DatasetRegistry.slugify_subset(" Night  Rain - 2 ") == "night_rain_2"
+    assert DatasetRegistry.slugify_subset("foo__bar___baz") == "foo_bar_baz"
+    assert DatasetRegistry.slugify_subset("---___---") == ""
+
+
+def test_add_subset_pulls_remote_config_and_validates(tmp_path):
+    import json
+    import pytest
+    from core.dataset_config import DatasetConfig, DatasetRegistry, StageConfig, SubsetConfig
+    from core.r2_sync import FakeS3Client, R2SyncManager
+
+    data_dir = tmp_path / "data"
+    fake_s3 = FakeS3Client()
+    r2_a = R2SyncManager(s3_client=fake_s3, bucket="bkt", local_data_dir=str(data_dir / "a"))
+    r2_b = R2SyncManager(s3_client=fake_s3, bucket="bkt", local_data_dir=str(data_dir / "b"))
+
+    reg_a = DatasetRegistry(datasets_dir=str(data_dir / "a" / "datasets"), r2_sync=r2_a)
+    reg_b = DatasetRegistry(datasets_dir=str(data_dir / "b" / "datasets"), r2_sync=r2_b)
+
+    ds = DatasetConfig(
+        id="citrus",
+        name="Citrus",
+        stages={
+            "stage1": StageConfig(
+                stage_id="stage1", name="Stage 1", pos_label="canker", neg_label="healthy"
+            )
+        },
+    )
+    reg_a.register_dataset(ds)
+
+    # Simulate client B having stale local config before client A adds "orchard_north"
+    stale_path = data_dir / "b" / "datasets" / "citrus" / "config.json"
+    stale_path.parent.mkdir(parents=True, exist_ok=True)
+    stale_path.write_text(json.dumps(ds.to_dict()), encoding="utf-8")
+
+    reg_a.add_subset("citrus", SubsetConfig("orchard_north", "Orchard North"))
+    updated_b = reg_b.add_subset("citrus", SubsetConfig("orchard_south", "Orchard South"))
+
+    assert set(updated_b.subsets.keys()) == {"default", "orchard_north", "orchard_south"}
+    remote_cfg = json.loads(fake_s3.objects["datasets/citrus/config.json"].decode("utf-8"))
+    assert set(remote_cfg["subsets"].keys()) == {"default", "orchard_north", "orchard_south"}
+
+    with pytest.raises(ValueError):
+        reg_b.add_subset("missing_ds", SubsetConfig("s1", "S1"))
+    with pytest.raises(ValueError):
+        reg_b.add_subset("citrus", SubsetConfig("bad__slug", "Bad"))
+    with pytest.raises(ValueError):
+        reg_b.add_subset("citrus", SubsetConfig("orchard_south", "Duplicate"))
+    with pytest.raises(ValueError):
+        reg_b.add_subset("citrus", SubsetConfig("valid_id", "   "))

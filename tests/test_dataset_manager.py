@@ -1,7 +1,7 @@
 import io
 import os
 import zipfile
-from PIL import Image
+from PIL import Image, ImageDraw
 import pytest
 from core.dataset_manager import DatasetManager
 
@@ -16,7 +16,15 @@ def dummy_raw_dataset(tmp_path):
             folder = base_dir / "raw" / stage / cls
             folder.mkdir(parents=True, exist_ok=True)
             for i in range(10):
-                img = Image.new("RGB", (800, 600), color=(i * 20, 100, 50))
+                img = Image.new("RGB", (800, 600), color=(20, 40, 60))
+                draw = ImageDraw.Draw(img)
+                # Distinct vertical stripes and 2D blocks per index so horizontal gradient dHash is non-zero
+                stripe_w = 40 + (i % 5) * 20
+                for x in range(0, 800, stripe_w * 2):
+                    draw.rectangle([x, 0, x + stripe_w, 600], fill=((i * 23 + 80) % 255, 180, (255 - i * 19) % 255))
+                bx = (i * 73) % 600
+                by = (i * 59) % 420
+                draw.rectangle([bx, by, bx + 150, by + 150], fill=(240, (i * 31) % 255, 30))
                 img.save(folder / f"img_{i}.jpg")
     return str(base_dir)
 

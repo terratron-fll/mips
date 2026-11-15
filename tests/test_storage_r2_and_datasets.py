@@ -1,17 +1,34 @@
 import io
 import json
 import os
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from core.dataset_config import DatasetConfig, StageConfig
 from core.dataset_manager import DatasetManager
 from core.r2_sync import FakeS3Client, R2SyncManager
 from core.storage import StorageManager
 
+_JPEG_SEQ = 0
 
-def _make_jpeg_bytes(color=(120, 200, 80), size=(1200, 900)) -> bytes:
+
+def _make_jpeg_bytes(color=(120, 200, 80), size=(1200, 900), seed=None) -> bytes:
+    global _JPEG_SEQ
+    if seed is None:
+        _JPEG_SEQ += 1
+        seed = _JPEG_SEQ
+    img = Image.new("RGB", size, color=color)
+    draw = ImageDraw.Draw(img)
+    band = 50 + (seed % 7) * 25
+    for x in range(0, size[0], band * 2):
+        draw.rectangle(
+            [x, 0, min(size[0], x + band), size[1]],
+            fill=((seed * 47 + 30) % 255, (seed * 89 + 90) % 255, (seed * 131 + 15) % 255),
+        )
+    bx = (seed * 113) % max(1, size[0] - 200)
+    by = (seed * 97) % max(1, size[1] - 200)
+    draw.rectangle([bx, by, bx + 180, by + 180], fill=(250, 250, (seed * 61) % 255))
     buf = io.BytesIO()
-    Image.new("RGB", size, color=color).save(buf, format="JPEG")
+    img.save(buf, format="JPEG")
     return buf.getvalue()
 
 
@@ -80,7 +97,7 @@ def test_dataset_manager_append_only_split_and_force_resplit(tmp_path):
     raw_keys = [k for k in s3.objects if k.startswith("datasets/waste_sorter/raw/")]
     assert len(raw_keys) == 8
 
-    mgr.process_and_split_dataset(test_ratio=0.3, seed=42, force_resplit=False)
+    mgr.process_and_split_dataset(test_ratio=0.3, seed=42, mode="expand_test")
     manifest_path = os.path.join(mgr.dataset_root, "split_manifest.json")
     manifest1 = json.loads(open(manifest_path).read())
     assert manifest1["split_version"] == 1
@@ -92,14 +109,19 @@ def test_dataset_manager_append_only_split_and_force_resplit(tmp_path):
     # Add 2 more images and run append-only split: existing 8 assignments MUST NOT move
     mgr.save_uploaded_images("stage1", "recyclable", [("IMG_0001.jpg", _make_jpeg_bytes())])
     mgr.save_uploaded_images("stage1", "trash", [("IMG_0001.jpg", _make_jpeg_bytes())])
-    mgr.process_and_split_dataset(test_ratio=0.3, seed=42, force_resplit=False)
+    mgr.process_and_split_dataset(test_ratio=0.3, seed=42, mode="expand_test")
     manifest2 = json.loads(open(manifest_path).read())
     assert manifest2["split_version"] == 1
     assert len(manifest2["assignments"]) == 10
     for key, split in first_assignments.items():
         assert manifest2["assignments"][key] == split
 
-    # Force full re-split bumps split_version
-    mgr.process_and_split_dataset(test_ratio=0.3, seed=42, force_resplit=True)
+    # Upload 2 more new distinct images per class so expand_test grows the test set & bumps split_version
+    mgr.save_uploaded_images("stage1", "recyclable", [("IMG_0002.jpg", _make_jpeg_bytes()), ("IMG_0003.jpg", _make_jpeg_bytes())])
+    mgr.save_uploaded_images("stage1", "trash", [("IMG_0002.jpg", _make_jpeg_bytes()), ("IMG_0003.jpg", _make_jpeg_bytes())])
+    mgr.process_and_split_dataset(test_ratio=0.3, seed=42, mode="expand_test")
     manifest3 = json.loads(open(manifest_path).read())
     assert manifest3["split_version"] == 2
+    for key, split in first_assignments.items():
+        if split == "test":
+            assert manifest3["assignments"][key] == "test"

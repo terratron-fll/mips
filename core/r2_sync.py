@@ -10,6 +10,31 @@ from typing import Any, Dict, List, Mapping, Optional
 logger = logging.getLogger("mips.r2_sync")
 
 
+def _parse_iso_utc(ts: Optional[str]) -> datetime:
+    """Parse an ISO-8601 timestamp to aware UTC datetime, falling back to datetime.min."""
+    raw = str(ts or "").strip()
+    if not raw:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _is_missing_key_error(exc: Exception) -> bool:
+    if isinstance(exc, KeyError):
+        return True
+    resp = getattr(exc, "response", None)
+    if isinstance(resp, Mapping):
+        err = resp.get("Error")
+        if isinstance(err, Mapping):
+            return err.get("Code") in ("NoSuchKey", "404", "NotFound")
+    return False
+
+
 class FakeS3Client:
     """In-memory S3-compatible client for deterministic unit testing."""
 
@@ -199,6 +224,82 @@ class R2SyncManager:
         ctype = "application/json" if remote_key.endswith(".json") else "application/octet-stream"
         return self._put_bytes(remote_key, data, content_type=ctype)
 
+    def pull_file(self, remote_key: str, local_path: str) -> bool:
+        """Download a single object from R2 into local_path, treating missing keys as cache misses."""
+        if not self.is_configured():
+            return False
+        with self._lock:
+            try:
+                resp = self.s3_client.get_object(Bucket=self.bucket, Key=remote_key)
+                data = resp["Body"].read()
+                self._atomic_write_bytes(local_path, data)
+                self.last_sync_at = datetime.now(timezone.utc).isoformat()
+                self.last_sync_status = "ok"
+                self.last_sync_error = None
+                return True
+            except Exception as exc:
+                if _is_missing_key_error(exc):
+                    return False
+                self.last_sync_status = "degraded"
+                self.last_sync_error = self._sanitize_error(exc)
+                logger.warning("R2 pull_file failed for %s: %s", remote_key, self.last_sync_error)
+                return False
+
+    def push_lifecycle_map(
+        self, dataset_id: str, updates: Dict[str, Dict[str, str]]
+    ) -> bool:
+        """Pull-merge-push datasets/<dataset_id>/run_lifecycle.json keeping newer timestamps."""
+        if not self.is_configured():
+            return False
+        remote_key = f"datasets/{dataset_id}/run_lifecycle.json"
+        with self._lock:
+            try:
+                raw_bytes = self._get_bytes(remote_key)
+                remote_map = json.loads(raw_bytes.decode("utf-8"))
+            except Exception as exc:
+                if _is_missing_key_error(exc):
+                    remote_map = {"runs": {}}
+                else:
+                    self.last_sync_status = "degraded"
+                    self.last_sync_error = self._sanitize_error(exc)
+                    logger.warning(
+                        "R2 push_lifecycle_map read failed for %s: %s",
+                        remote_key,
+                        self.last_sync_error,
+                    )
+                    return False
+
+            merged_runs: Dict[str, Dict[str, str]] = {}
+            if isinstance(remote_map, dict) and isinstance(remote_map.get("runs"), dict):
+                for rid, entry in remote_map["runs"].items():
+                    if isinstance(entry, dict):
+                        merged_runs[str(rid)] = {
+                            "status": str(entry.get("status", "candidate")),
+                            "updated_at": str(entry.get("updated_at") or ""),
+                        }
+
+            for rid, upd in updates.items():
+                if not isinstance(upd, dict):
+                    continue
+                new_status = str(upd.get("status", ""))
+                new_updated = str(upd.get("updated_at") or "")
+                prev = merged_runs.get(rid)
+                if prev is None or _parse_iso_utc(new_updated) >= _parse_iso_utc(prev.get("updated_at")):
+                    merged_runs[str(rid)] = {
+                        "status": new_status,
+                        "updated_at": new_updated,
+                    }
+
+            payload = {
+                "runs": merged_runs,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+            return self._put_bytes(
+                remote_key,
+                json.dumps(payload, indent=2).encode("utf-8"),
+                content_type="application/json",
+            )
+
     def push_run(self, record: Dict[str, Any]) -> bool:
         run_id = record.get("id")
         if not self.is_configured() or not run_id:
@@ -240,17 +341,31 @@ class R2SyncManager:
         with self._lock:
             try:
                 files_updated = 0
+                overlays_by_dataset: Dict[str, Dict[str, Any]] = {}
                 for prefix in ("datasets/", "gemini_cache/"):
                     for obj in self._list_objects(prefix):
                         key = obj["Key"]
                         is_ds_meta = prefix == "datasets/" and (
-                            key.endswith("/config.json") or key.endswith("/split_manifest.json")
+                            key.endswith("/config.json")
+                            or key.endswith("/split_manifest.json")
+                            or key.endswith("/run_lifecycle.json")
                         )
                         is_cache = prefix == "gemini_cache/" and key.endswith(".json")
                         if is_ds_meta or is_cache:
+                            raw_bytes = self._get_bytes(key)
                             dest = os.path.join(self.local_data_dir, key)
-                            self._atomic_write_bytes(dest, self._get_bytes(key))
+                            self._atomic_write_bytes(dest, raw_bytes)
                             files_updated += 1
+                            if prefix == "datasets/" and key.endswith("/run_lifecycle.json"):
+                                key_parts = key.split("/")
+                                if len(key_parts) == 3:
+                                    ds_id_overlay = key_parts[1]
+                                    try:
+                                        parsed_ov = json.loads(raw_bytes.decode("utf-8"))
+                                        if isinstance(parsed_ov, dict):
+                                            overlays_by_dataset[ds_id_overlay] = parsed_ov
+                                    except (json.JSONDecodeError, UnicodeDecodeError):
+                                        pass
 
                 existing_runs: List[Dict[str, Any]] = []
                 if os.path.exists(target_db):
@@ -279,7 +394,34 @@ class R2SyncManager:
                             known_ids.add(rec_id)
                             runs_added += 1
 
-                if runs_added > 0 or not os.path.exists(target_db):
+                # Apply lifecycle overlays after merging runs/*.json
+                status_changed = False
+                for ds_id_overlay, overlay_doc in overlays_by_dataset.items():
+                    runs_map = overlay_doc.get("runs")
+                    if not isinstance(runs_map, dict):
+                        continue
+                    for run in existing_runs:
+                        if not isinstance(run, dict):
+                            continue
+                        if run.get("dataset_id") and run.get("dataset_id") != ds_id_overlay:
+                            continue
+                        rid = run.get("id")
+                        if not rid or rid not in runs_map:
+                            continue
+                        ov = runs_map[rid]
+                        if not isinstance(ov, dict):
+                            continue
+                        ov_status = ov.get("status")
+                        ov_updated = ov.get("updated_at")
+                        ov_dt = _parse_iso_utc(ov_updated)
+                        run_dt = _parse_iso_utc(run.get("status_updated_at") or run.get("timestamp") or "")
+                        if ov_dt >= run_dt and ov_status:
+                            if run.get("status") != ov_status or run.get("status_updated_at") != ov_updated:
+                                run["status"] = ov_status
+                                run["status_updated_at"] = ov_updated
+                                status_changed = True
+
+                if runs_added > 0 or status_changed or not os.path.exists(target_db):
                     existing_runs.sort(key=lambda r: r.get("timestamp", ""))
                     self._atomic_write_bytes(
                         target_db, json.dumps(existing_runs, indent=2).encode("utf-8")
@@ -333,16 +475,19 @@ class R2SyncManager:
                 logger.warning("R2 pull_dataset_prefix(%s, %s) failed: %s", dataset_id, prefix, self.last_sync_error)
                 return 0
 
-    def ensure_training_pack_local(self, dataset_id: str, stage: str) -> bool:
-        """Download datasets/<dataset_id>/training_packs/<stage>_train.zip if missing locally."""
+    def ensure_training_pack_local(
+        self, dataset_id: str, stage: str, pack_filename: Optional[str] = None
+    ) -> bool:
+        """Download datasets/<dataset_id>/training_packs/<pack_filename> if missing locally."""
+        filename = pack_filename or f"{stage}_train.zip"
         local_zip = os.path.join(
-            self.local_data_dir, "datasets", dataset_id, "training_packs", f"{stage}_train.zip"
+            self.local_data_dir, "datasets", dataset_id, "training_packs", filename
         )
         if os.path.exists(local_zip):
             return True
         if not self.is_configured():
             return False
-        remote_key = f"datasets/{dataset_id}/training_packs/{stage}_train.zip"
+        remote_key = f"datasets/{dataset_id}/training_packs/{filename}"
         try:
             data = self._get_bytes(remote_key)
             self._atomic_write_bytes(local_zip, data)
