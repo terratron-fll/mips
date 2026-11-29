@@ -207,13 +207,8 @@ class DatasetRegistry:
 
     def _ensure_presets(self) -> None:
         os.makedirs(self.datasets_dir, exist_ok=True)
-        existing_configs = [
-            name
-            for name in os.listdir(self.datasets_dir)
-            if os.path.exists(self._config_path(name))
-        ]
-        if not existing_configs:
-            for preset in _built_in_presets():
+        for preset in _built_in_presets():
+            if not os.path.exists(self._config_path(preset.id)):
                 self._write_config(preset, push_r2=False)
 
     def _write_config(self, dataset: DatasetConfig, push_r2: bool = True) -> None:

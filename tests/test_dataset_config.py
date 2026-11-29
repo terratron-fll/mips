@@ -1,6 +1,6 @@
 import json
 import pytest
-from core.dataset_config import StageConfig, DatasetConfig, DatasetRegistry
+from core.dataset_config import StageConfig, DatasetConfig, DatasetRegistry, SubsetConfig
 from core.r2_sync import FakeS3Client, R2SyncManager
 
 
@@ -173,3 +173,45 @@ def test_add_subset_pulls_remote_config_and_validates(tmp_path):
         reg_b.add_subset("citrus", SubsetConfig("orchard_south", "Duplicate"))
     with pytest.raises(ValueError):
         reg_b.add_subset("citrus", SubsetConfig("valid_id", "   "))
+
+
+def test_missing_builtin_preset_seeded_when_r2_has_partial_configs(tmp_path):
+    s3 = FakeS3Client()
+    custom_tutorial = DatasetConfig(
+        id="tutorial_cat",
+        name="Tutorial: Cat vs Not-Cat",
+        icon="🐱",
+        description="Onboarding Hello World dataset.",
+        has_pipeline=False,
+        split_version=3,
+        stages={
+            "intro": StageConfig(
+                stage_id="intro",
+                name="Tutorial: Cat vs Not-Cat",
+                pos_label="cat",
+                neg_label="not_cat",
+            )
+        },
+        subsets={
+            "default": SubsetConfig("default", "Default Cohort"),
+            "extra_cohort": SubsetConfig("extra_cohort", "Extra Cohort"),
+        },
+    )
+    s3.put_object(
+        Bucket="mips",
+        Key="datasets/tutorial_cat/config.json",
+        Body=json.dumps(custom_tutorial.to_dict()).encode("utf-8"),
+    )
+
+    sync = R2SyncManager(s3_client=s3, bucket="mips", local_data_dir=str(tmp_path))
+    sync.pull_metadata()
+
+    registry = DatasetRegistry(datasets_dir=str(tmp_path / "datasets"), r2_sync=sync)
+
+    assert [d.id for d in registry.list_datasets()] == ["invasive_plants", "tutorial_cat"]
+
+    loaded_tutorial = registry.get_dataset("tutorial_cat")
+    assert loaded_tutorial is not None
+    assert loaded_tutorial.split_version == 3
+    assert "extra_cohort" in loaded_tutorial.subsets
+    assert "datasets/invasive_plants/config.json" not in s3.objects
